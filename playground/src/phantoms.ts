@@ -273,19 +273,15 @@ function rasterize(placement: Placement, box: VoxelBox, target: Target): void {
       stepK[row] * (origin[2] - center[2]),
   );
 
-  const localX = (i: number, j: number, k: number): number =>
-    start[0] + stepI[0] * i + stepJ[0] * j + stepK[0] * k;
-  const localY = (i: number, j: number, k: number): number =>
-    start[1] + stepI[1] * i + stepJ[1] * j + stepK[1] * k;
-  const localZ = (i: number, j: number, k: number): number =>
-    start[2] + stepI[2] * i + stepJ[2] * j + stepK[2] * k;
+  const local = (row: 0 | 1 | 2, i: number, j: number, k: number): number =>
+    start[row] + stepI[row] * i + stepJ[row] * j + stepK[row] * k;
 
   const inside = (i: number, j: number, k: number): boolean => {
-    const px = localX(i, j, k);
+    const px = local(0, i, j, k);
     if (Math.abs(px) > halfExtent[0]) return false;
-    const py = localY(i, j, k);
+    const py = local(1, i, j, k);
     if (Math.abs(py) > halfExtent[1]) return false;
-    const pz = localZ(i, j, k);
+    const pz = local(2, i, j, k);
     if (Math.abs(pz) > halfExtent[2]) return false;
     const base = phantom.distance(px, py, pz);
     if (base > roughness) return false;
@@ -310,11 +306,11 @@ function rasterize(placement: Placement, box: VoxelBox, target: Target): void {
       const mj = cj + cellCenter;
       for (let ci = 0; ci < w; ci += CELL) {
         const mi = ci + cellCenter;
-        const cx = localX(mi, mj, mk);
+        const cx = local(0, mi, mj, mk);
         if (Math.abs(cx) > cullExtent[0]) continue;
-        const cy = localY(mi, mj, mk);
+        const cy = local(1, mi, mj, mk);
         if (Math.abs(cy) > cullExtent[1]) continue;
-        const cz = localZ(mi, mj, mk);
+        const cz = local(2, mi, mj, mk);
         if (Math.abs(cz) > cullExtent[2]) continue;
         const centerDistance = phantom.distance(cx, cy, cz);
         if (centerDistance > cullDistance) continue;

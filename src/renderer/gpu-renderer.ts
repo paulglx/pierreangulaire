@@ -1,7 +1,7 @@
 import { bytesPerVoxel, CELL_SIZE } from '../brick-store';
 import type { BlendMode } from '../blend';
-import type { VolumeFormat } from '../geometry';
-import { dot } from '../math';
+import type { VolumeFormat, VolumeGeometry } from '../geometry';
+import { dot, type Vec3 } from '../math';
 import { OVERLAP_DEPTH, type SegmentationDirtyRegion } from '../segmentation';
 import type { DebugView, Viewport } from '../viewport';
 import { applyRescale, type Volume } from '../volume';
@@ -22,7 +22,8 @@ import {
 import { raycastShader, segmentationResolveShader } from './raycast-shader';
 import type { Renderer } from './renderer';
 
-const UNIFORM_FLOATS = 52;
+const UNIFORM_ROWS = 13;
+const UNIFORM_FLOATS = UNIFORM_ROWS * 4;
 const RANGE_FLOATS = 4;
 const SEG_VOXEL_BYTES = OVERLAP_DEPTH * 2;
 const TIMESTAMP_BYTES = 16;
@@ -55,10 +56,15 @@ interface ViewportResource {
   bindGroup: GPUBindGroup | null;
   bindGroupVolumeId: string | null;
   bindGroupSegView: GPUTextureView | null;
-  segTarget: { texture: GPUTexture; view: GPUTextureView } | null;
+  segTarget: SegTarget | null;
   resolveBindGroup: GPUBindGroup | null;
   resolveBindGroupVolumeId: string | null;
   timing: FrameTiming | null;
+}
+
+interface SegTarget {
+  texture: GPUTexture;
+  view: GPUTextureView;
 }
 
 interface FrameTiming {
@@ -162,36 +168,16 @@ export class GPURenderer implements Renderer {
           visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
           buffer: { type: 'uniform' },
         },
-        {
-          binding: 1,
-          visibility: GPUShaderStage.FRAGMENT,
-          texture: { sampleType: poolSampleType(format), viewDimension: '3d' },
-        },
-        {
-          binding: 2,
-          visibility: GPUShaderStage.FRAGMENT,
-          texture: { sampleType: 'uint', viewDimension: '3d' },
-        },
+        texture3dEntry(1, poolSampleType(format)),
+        texture3dEntry(2, 'uint'),
         {
           binding: 3,
           visibility: GPUShaderStage.FRAGMENT,
           buffer: { type: 'read-only-storage' },
         },
-        {
-          binding: 4,
-          visibility: GPUShaderStage.FRAGMENT,
-          texture: { sampleType: 'unfilterable-float', viewDimension: '3d' },
-        },
-        {
-          binding: 5,
-          visibility: GPUShaderStage.FRAGMENT,
-          texture: { sampleType: 'sint', viewDimension: '3d' },
-        },
-        {
-          binding: 6,
-          visibility: GPUShaderStage.FRAGMENT,
-          texture: { sampleType: poolSampleType(format), viewDimension: '3d' },
-        },
+        texture3dEntry(4, 'unfilterable-float'),
+        texture3dEntry(5, 'sint'),
+        texture3dEntry(6, poolSampleType(format)),
       ],
     });
     this.layouts.set(texelType, layout);
@@ -237,7 +223,7 @@ export class GPURenderer implements Renderer {
 
   onVolumeCreated(volume: Volume): void {
     const [nbx, nby, nbz] = volume.store.bricksPerAxis;
-    const brickCount = nbx * nby * nbz;
+    const { brickCount } = volume.store;
     const [dx, dy, dz] = volume.geometry.dims;
     const maxDimension = this.device.limits.maxTextureDimension3D;
     const { tiles, tileDepth } = depthTiling(
@@ -575,28 +561,6 @@ export class GPURenderer implements Renderer {
       const volumeResource = this.volumes.get(viewport.volume.id);
       if (!resource || !volumeResource) continue;
 
-      const segView = volumeResource.segAtlasView ?? this.emptySegView;
-      if (
-        resource.bindGroup === null ||
-        resource.bindGroupVolumeId !== viewport.volume.id ||
-        resource.bindGroupSegView !== segView
-      ) {
-        resource.bindGroup = this.device.createBindGroup({
-          layout: this.layoutFor(volumeResource.format),
-          entries: [
-            { binding: 0, resource: { buffer: resource.uniformBuffer } },
-            { binding: 1, resource: volumeResource.poolView },
-            { binding: 2, resource: segView },
-            { binding: 3, resource: { buffer: volumeResource.labelBuffer } },
-            { binding: 4, resource: volumeResource.rangeView },
-            { binding: 5, resource: volumeResource.pageView },
-            { binding: 6, resource: volumeResource.cellView },
-          ],
-        });
-        resource.bindGroupVolumeId = viewport.volume.id;
-        resource.bindGroupSegView = segView;
-      }
-
       const segmentation = viewport.volume.segmentation;
       if (volumeResource.labelVersion !== segmentation.labelVersion) {
         this.device.queue.writeBuffer(volumeResource.labelBuffer, 0, segmentation.labelTable);
@@ -604,12 +568,7 @@ export class GPURenderer implements Renderer {
       }
 
       const segEnabled = viewport.segmentationVisible && volumeResource.segAtlas !== null;
-      writeUniforms(
-        resource.uniformData,
-        viewport,
-        viewport.segmentationAntialiasing,
-        volumeResource.tileDepth,
-      );
+      writeUniforms(resource.uniformData, viewport, volumeResource.tileDepth);
       this.device.queue.writeBuffer(resource.uniformBuffer, 0, resource.uniformData);
 
       const canvasTexture = resource.context.getCurrentTexture();
@@ -622,24 +581,8 @@ export class GPURenderer implements Renderer {
           storeOp: 'store',
         },
       ];
-      let segTarget = resource.segTarget;
-      if (segEnabled) {
-        if (
-          segTarget === null ||
-          segTarget.texture.width !== canvasTexture.width ||
-          segTarget.texture.height !== canvasTexture.height
-        ) {
-          segTarget?.texture.destroy();
-          const texture = this.device.createTexture({
-            size: { width: canvasTexture.width, height: canvasTexture.height },
-            format: 'rgba32uint',
-            usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
-          });
-          segTarget = { texture, view: texture.createView() };
-          resource.segTarget = segTarget;
-          resource.resolveBindGroup = null;
-          resource.resolveBindGroupVolumeId = null;
-        }
+      const segTarget = segEnabled ? this.segTargetFor(resource, canvasTexture) : null;
+      if (segTarget) {
         colorAttachments.push({
           view: segTarget.view,
           clearValue: { r: 0, g: 0, b: 0, a: 0 },
@@ -662,11 +605,11 @@ export class GPURenderer implements Renderer {
       pass.setPipeline(
         this.pipelineFor(volumeResource.format, viewport.blendMode, segEnabled, viewport.debugView),
       );
-      pass.setBindGroup(0, resource.bindGroup);
+      pass.setBindGroup(0, this.bindGroupFor(resource, viewport.volume.id, volumeResource));
       pass.draw(3);
       pass.end();
 
-      if (segEnabled && segTarget) {
+      if (segTarget) {
         if (
           resource.resolveBindGroup === null ||
           resource.resolveBindGroupVolumeId !== viewport.volume.id
@@ -706,6 +649,52 @@ export class GPURenderer implements Renderer {
     for (const entry of timed) void readFrameTiming(entry.viewport, entry.timing);
   }
 
+  private bindGroupFor(
+    resource: ViewportResource,
+    volumeId: string,
+    volumeResource: VolumeResource,
+  ): GPUBindGroup {
+    const segView = volumeResource.segAtlasView ?? this.emptySegView;
+    if (
+      resource.bindGroup !== null &&
+      resource.bindGroupVolumeId === volumeId &&
+      resource.bindGroupSegView === segView
+    ) {
+      return resource.bindGroup;
+    }
+    resource.bindGroup = this.device.createBindGroup({
+      layout: this.layoutFor(volumeResource.format),
+      entries: [
+        { binding: 0, resource: { buffer: resource.uniformBuffer } },
+        { binding: 1, resource: volumeResource.poolView },
+        { binding: 2, resource: segView },
+        { binding: 3, resource: { buffer: volumeResource.labelBuffer } },
+        { binding: 4, resource: volumeResource.rangeView },
+        { binding: 5, resource: volumeResource.pageView },
+        { binding: 6, resource: volumeResource.cellView },
+      ],
+    });
+    resource.bindGroupVolumeId = volumeId;
+    resource.bindGroupSegView = segView;
+    return resource.bindGroup;
+  }
+
+  private segTargetFor(resource: ViewportResource, canvasTexture: GPUTexture): SegTarget {
+    const { width, height } = canvasTexture;
+    const current = resource.segTarget;
+    if (current?.texture.width === width && current.texture.height === height) return current;
+    current?.texture.destroy();
+    const texture = this.device.createTexture({
+      size: { width, height },
+      format: 'rgba32uint',
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+    });
+    resource.segTarget = { texture, view: texture.createView() };
+    resource.resolveBindGroup = null;
+    resource.resolveBindGroupVolumeId = null;
+    return resource.segTarget;
+  }
+
   destroy(): void {
     for (const id of this.viewports.keys()) this.destroyViewport(id);
     for (const resource of this.volumes.values()) releaseVolumeResource(resource);
@@ -737,7 +726,10 @@ function releaseVolumeResource(resource: VolumeResource): void {
   resource.labelBuffer.destroy();
 }
 
-function brickTexel(grid: readonly [number, number, number], index: number): GPUOrigin3DDict {
+function brickTexel(
+  grid: readonly [number, number, number],
+  index: number,
+): { x: number; y: number; z: number } {
   const [nbx, nby] = grid;
   return {
     x: index % nbx,
@@ -748,9 +740,7 @@ function brickTexel(grid: readonly [number, number, number], index: number): GPU
 
 function brickNeighborhood(grid: readonly [number, number, number], index: number): number[] {
   const [nbx, nby, nbz] = grid;
-  const bx = index % nbx;
-  const by = Math.floor(index / nbx) % nby;
-  const bz = Math.floor(index / (nbx * nby));
+  const { x: bx, y: by, z: bz } = brickTexel(grid, index);
   const out: number[] = [];
   for (let z = Math.max(0, bz - 1); z <= Math.min(nbz - 1, bz + 1); z++) {
     for (let y = Math.max(0, by - 1); y <= Math.min(nby - 1, by + 1); y++) {
@@ -762,83 +752,51 @@ function brickNeighborhood(grid: readonly [number, number, number], index: numbe
   return out;
 }
 
-function writeUniforms(
-  arr: Float32Array,
-  viewport: Viewport,
-  segAntialias: boolean,
-  tileDepth: number,
-): void {
-  const camera = viewport.camera;
-  const { right, trueUp, normal } = camera.basis();
-  const geometry = viewport.volume.geometry;
-  const aspect = viewport.canvas.width / viewport.canvas.height;
-  const halfHeight = camera.zoom;
-  const halfWidth = camera.zoom * aspect;
-  const { focalPoint } = camera;
+function texture3dEntry(
+  binding: number,
+  sampleType: GPUTextureSampleType,
+): GPUBindGroupLayoutEntry {
+  return {
+    binding,
+    visibility: GPUShaderStage.FRAGMENT,
+    texture: { sampleType, viewDimension: '3d' },
+  };
+}
+
+function voxelsPerWorldUnit({ direction, spacing }: VolumeGeometry, along: Vec3): number {
+  return Math.hypot(
+    dot(along, direction[0]) / spacing[0],
+    dot(along, direction[1]) / spacing[1],
+    dot(along, direction[2]) / spacing[2],
+  );
+}
+
+function writeUniforms(arr: Float32Array, viewport: Viewport, tileDepth: number): void {
+  const { camera, canvas, slabThickness, windowLevel } = viewport;
+  const { geometry, store, rescale } = viewport.volume;
   const { direction, origin, spacing, dims } = geometry;
-  const samplesPerWorld = Math.hypot(
-    dot(normal, direction[0]) / spacing[0],
-    dot(normal, direction[1]) / spacing[1],
-    dot(normal, direction[2]) / spacing[2],
-  );
-  const sampleCount = Math.max(1, Math.ceil(viewport.slabThickness * samplesPerWorld));
+  const { right, trueUp, normal } = camera.basis();
+  const halfHeight = camera.zoom;
+  const halfWidth = camera.zoom * (canvas.width / canvas.height);
+  const sampleCount = Math.max(1, Math.ceil(slabThickness * voxelsPerWorldUnit(geometry, normal)));
+  const worldPerPixel = (2 * halfHeight) / canvas.height;
+  const pixelVoxels = worldPerPixel * voxelsPerWorldUnit(geometry, right);
+  const cellsPerAxis = dims.map((dim) => Math.ceil(dim / CELL_SIZE));
 
-  arr[0] = right[0];
-  arr[1] = right[1];
-  arr[2] = right[2];
-  arr[3] = halfWidth;
-  arr[4] = trueUp[0];
-  arr[5] = trueUp[1];
-  arr[6] = trueUp[2];
-  arr[7] = halfHeight;
-  arr[8] = normal[0];
-  arr[9] = normal[1];
-  arr[10] = normal[2];
-  arr[11] = viewport.slabThickness;
-  arr[12] = focalPoint[0];
-  arr[13] = focalPoint[1];
-  arr[14] = focalPoint[2];
-  arr[15] = sampleCount;
-  arr[16] = direction[0][0];
-  arr[17] = direction[0][1];
-  arr[18] = direction[0][2];
-  arr[19] = viewport.windowLevel.center;
-  arr[20] = direction[1][0];
-  arr[21] = direction[1][1];
-  arr[22] = direction[1][2];
-  arr[23] = viewport.windowLevel.width;
-  arr[24] = direction[2][0];
-  arr[25] = direction[2][1];
-  arr[26] = direction[2][2];
-  arr[27] = segAntialias ? 1 : 0;
-  arr[28] = origin[0];
-  arr[29] = origin[1];
-  arr[30] = origin[2];
-
-  const voxelsPerWorld = Math.hypot(
-    dot(right, direction[0]) / spacing[0],
-    dot(right, direction[1]) / spacing[1],
-    dot(right, direction[2]) / spacing[2],
-  );
-  const worldPerPixel = (2 * halfHeight) / viewport.canvas.height;
-  arr[31] = worldPerPixel * voxelsPerWorld;
-
-  const store = viewport.volume.store;
-  arr[32] = spacing[0];
-  arr[33] = spacing[1];
-  arr[34] = spacing[2];
-  arr[35] = store.brickSize;
-  arr[36] = dims[0];
-  arr[37] = dims[1];
-  arr[38] = dims[2];
-  arr[39] = viewport.volume.rescale.slope;
-  arr[40] = store.bricksPerAxis[0];
-  arr[41] = store.bricksPerAxis[1];
-  arr[42] = store.bricksPerAxis[2];
-  arr[43] = viewport.volume.rescale.intercept;
-  arr[44] = Math.ceil(dims[0] / CELL_SIZE);
-  arr[45] = Math.ceil(dims[1] / CELL_SIZE);
-  arr[46] = Math.ceil(dims[2] / CELL_SIZE);
-  arr[47] = CELL_SIZE;
-  arr[48] = tileDepth;
+  const rows: (readonly [xyz: readonly number[], w: number])[] = [
+    [right, halfWidth],
+    [trueUp, halfHeight],
+    [normal, slabThickness],
+    [camera.focalPoint, sampleCount],
+    [direction[0], windowLevel.center],
+    [direction[1], windowLevel.width],
+    [direction[2], viewport.segmentationAntialiasing ? 1 : 0],
+    [origin, pixelVoxels],
+    [spacing, store.brickSize],
+    [dims, rescale.slope],
+    [store.bricksPerAxis, rescale.intercept],
+    [cellsPerAxis, CELL_SIZE],
+    [[tileDepth, 0, 0], 0],
+  ];
+  rows.forEach(([xyz, w], row) => arr.set([...xyz, w], row * 4));
 }

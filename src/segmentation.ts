@@ -52,18 +52,17 @@ function assertSegment(segment: number): void {
   }
 }
 
+function writeLabel(table: Float32Array, segment: number, style: LabelStyle): void {
+  table.set(style.visible ? [...style.color, style.opacity] : [0, 0, 0, 0], segment * 4);
+}
+
 let sharedDefaultTable: Float32Array | null = null;
 
 function defaultLabelTable(): Float32Array {
   if (sharedDefaultTable) return sharedDefaultTable;
   sharedDefaultTable = new Float32Array(SEGMENT_COUNT * 4);
   for (let segment = 1; segment < SEGMENT_COUNT; segment++) {
-    const { color, opacity } = defaultStyle(segment);
-    const offset = segment * 4;
-    sharedDefaultTable[offset] = color[0];
-    sharedDefaultTable[offset + 1] = color[1];
-    sharedDefaultTable[offset + 2] = color[2];
-    sharedDefaultTable[offset + 3] = opacity;
+    writeLabel(sharedDefaultTable, segment, defaultStyle(segment));
   }
   return sharedDefaultTable;
 }
@@ -72,10 +71,10 @@ export class Segmentation {
   readonly geometry: VolumeGeometry;
   readonly brickSize: number;
   readonly bricksPerAxis: readonly [number, number, number];
+  readonly labelTable = defaultLabelTable().slice();
 
   private readonly bricks: (Uint16Array | null)[];
   private readonly styles = new Map<number, LabelStyle>();
-  private readonly labels: Float32Array;
   private readonly voxelsPerSegment = new Uint32Array(SEGMENT_COUNT);
   private readonly slotsPerBrick: Uint32Array;
   private readonly dirty = new Map<number, TouchedBox>();
@@ -90,15 +89,10 @@ export class Segmentation {
     const [nbx, nby, nbz] = this.bricksPerAxis;
     this.bricks = Array.from({ length: nbx * nby * nbz }, () => null);
     this.slotsPerBrick = new Uint32Array(nbx * nby * nbz);
-    this.labels = defaultLabelTable().slice();
   }
 
   get labelVersion(): number {
     return this.version;
-  }
-
-  get labelTable(): Float32Array {
-    return this.labels;
   }
 
   getLabelStyle(segment: number): LabelStyle {
@@ -107,15 +101,7 @@ export class Segmentation {
 
   setLabelStyle(segment: number, style: LabelStyle): void {
     this.styles.set(segment, style);
-    const offset = segment * 4;
-    if (style.visible) {
-      this.labels[offset] = style.color[0];
-      this.labels[offset + 1] = style.color[1];
-      this.labels[offset + 2] = style.color[2];
-      this.labels[offset + 3] = style.opacity;
-    } else {
-      this.labels.fill(0, offset, offset + 4);
-    }
+    writeLabel(this.labelTable, segment, style);
     this.version++;
   }
 
@@ -183,14 +169,14 @@ export class Segmentation {
   }
 
   takeDirtyRegions(): SegmentationDirtyRegion[] {
-    const out: SegmentationDirtyRegion[] = [];
-    for (const [brick, box] of this.dirty) {
-      out.push({
+    const out = Array.from(
+      this.dirty,
+      ([brick, box]): SegmentationDirtyRegion => ({
         brick,
         offset: [box[0], box[1], box[2]],
         size: [box[3] - box[0] + 1, box[4] - box[1] + 1, box[5] - box[2] + 1],
-      });
-    }
+      }),
+    );
     this.dirty.clear();
     this.lastDirtyBrick = -1;
     this.lastDirtyBox = null;

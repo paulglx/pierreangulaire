@@ -92,8 +92,8 @@ function frameInfo(dataSet: DataSet): FrameInfo | null {
 }
 
 function volumeFormat(info: FrameInfo): VolumeFormat {
-  if (info.bitsAllocated <= 8) return info.signed ? 'int16' : 'uint8';
-  return info.signed ? 'int16' : 'uint16';
+  if (info.signed) return 'int16';
+  return info.bitsAllocated <= 8 ? 'uint8' : 'uint16';
 }
 
 function readRescale(dataSet: DataSet): Rescale {
@@ -159,10 +159,13 @@ function sliceHeader(file: File, dataSet: DataSet): SliceHeader | null {
   };
 }
 
-function buildGeometry(reference: SliceHeader, positions: Vec3[], normal: Vec3): VolumeGeometry {
+function buildGeometry(
+  reference: SliceHeader,
+  positions: Vec3[],
+  direction: readonly [Vec3, Vec3, Vec3],
+): VolumeGeometry {
   const { columns, rows } = reference.source.info;
-  const rowDir = normalize(vec3From(reference.orientation, 0) ?? [1, 0, 0]);
-  const columnDir = normalize(vec3From(reference.orientation, 3) ?? [0, 1, 0]);
+  const normal = direction[2];
   const rowSpacing = reference.pixelSpacing[0] ?? 1;
   const columnSpacing = reference.pixelSpacing[1] ?? 1;
 
@@ -177,7 +180,7 @@ function buildGeometry(reference: SliceHeader, positions: Vec3[], normal: Vec3):
     dims: [columns, rows, positions.length],
     spacing: [columnSpacing, rowSpacing, sliceSpacing],
     origin: first,
-    direction: [rowDir, columnDir, normal],
+    direction,
   };
 }
 
@@ -227,7 +230,7 @@ export async function openSeries(
     geometry: buildGeometry(
       reference,
       slices.map((slice) => slice.position),
-      normal,
+      [rowDir, columnDir, normal],
     ),
     format: volumeFormat(reference.source.info),
     rescale: reference.source.rescale,

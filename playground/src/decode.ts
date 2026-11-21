@@ -46,11 +46,13 @@ export function bytesPerSample(info: FrameInfo): number {
   return info.bitsAllocated <= 8 ? 1 : 2;
 }
 
+function sampleArrayType(info: FrameInfo) {
+  if (info.bitsAllocated <= 8) return info.signed ? Int8Array : Uint8Array;
+  return info.signed ? Int16Array : Uint16Array;
+}
+
 function allocSamples(info: FrameInfo, length: number): PixelSamples {
-  if (info.bitsAllocated <= 8) {
-    return info.signed ? new Int8Array(length) : new Uint8Array(length);
-  }
-  return info.signed ? new Int16Array(length) : new Uint16Array(length);
+  return new (sampleArrayType(info))(length);
 }
 
 function unpackBits(src: Uint8Array, start: number, end: number, outLength: number): Uint8Array {
@@ -175,30 +177,24 @@ class JpegBitReader {
     this.pos = start;
   }
 
-  private fill(): void {
-    if (this.pos >= this.data.length) {
-      this.bitBuffer = 0;
-      this.bitCount = 8;
-      return;
+  private nextEntropyByte(): number {
+    const byte = this.data[this.pos];
+    if (byte === undefined) return 0;
+    if (byte !== 0xff) {
+      this.pos++;
+      return byte;
     }
-    const byte = this.data[this.pos++]!;
-    if (byte === 0xff) {
-      const next = this.data[this.pos] ?? 0xd9;
-      if (next === 0x00) {
-        this.pos++;
-      } else {
-        this.pos--;
-        this.bitBuffer = 0;
-        this.bitCount = 8;
-        return;
-      }
-    }
-    this.bitBuffer = byte;
-    this.bitCount = 8;
+    const isStuffedByte = this.data[this.pos + 1] === 0x00;
+    if (!isStuffedByte) return 0;
+    this.pos += 2;
+    return 0xff;
   }
 
   bit(): number {
-    if (this.bitCount === 0) this.fill();
+    if (this.bitCount === 0) {
+      this.bitBuffer = this.nextEntropyByte();
+      this.bitCount = 8;
+    }
     this.bitCount--;
     return (this.bitBuffer >> this.bitCount) & 1;
   }
@@ -245,8 +241,6 @@ function receiveAndExtend(reader: JpegBitReader, magnitude: number): number {
 
 function predict(selection: number, left: number, above: number, aboveLeft: number): number {
   switch (selection) {
-    case 1:
-      return left;
     case 2:
       return above;
     case 3:
@@ -399,16 +393,9 @@ function readEncapsulatedFrame(bytes: Uint8Array): Uint8Array {
   return out;
 }
 
-function nativeSamples(bytes: Uint8Array, info: FrameInfo): PixelSamples {
-  const count = info.rows * info.columns;
-  if (info.bitsAllocated <= 8) {
-    return info.signed
-      ? new Int8Array(bytes.buffer, bytes.byteOffset, count)
-      : new Uint8Array(bytes.buffer, bytes.byteOffset, count);
-  }
-  return info.signed
-    ? new Int16Array(bytes.buffer, bytes.byteOffset, count)
-    : new Uint16Array(bytes.buffer, bytes.byteOffset, count);
+function nativeSamples(bytes: Uint8Array<ArrayBuffer>, info: FrameInfo): PixelSamples {
+  const SampleArray = sampleArrayType(info);
+  return new SampleArray(bytes.buffer, bytes.byteOffset, info.rows * info.columns);
 }
 
 function alignRescale(raw: PixelSamples, from: Rescale, to: Rescale): PixelSamples {

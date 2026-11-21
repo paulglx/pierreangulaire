@@ -37,7 +37,7 @@ import {
   ZoomIn,
 } from 'lucide';
 import { decodeSeries, openSeries, type Series, type SliceLoad } from './dicom';
-import { paintRandomPhantom } from './phantoms';
+import { type PaintedPhantom, paintRandomPhantom } from './phantoms';
 import './style.css';
 
 const statusEl = document.querySelector<HTMLDivElement>('#status')!;
@@ -53,11 +53,7 @@ const primaryToolsEl = document.querySelector<HTMLDivElement>('#primary-tools')!
 
 const KEBAB_RAD_PER_SEC = (2 * Math.PI) / 24;
 
-const PANELS: { id: string; orientation: Orientation }[] = [
-  { id: 'axial', orientation: 'axial' },
-  { id: 'coronal', orientation: 'coronal' },
-  { id: 'sagittal', orientation: 'sagittal' },
-];
+const ORIENTATIONS: Orientation[] = ['axial', 'coronal', 'sagittal'];
 
 const BLEND_MODES: { mode: BlendMode; label: string; name: string }[] = [
   { mode: BlendMode.MIP, label: 'MIP', name: 'Maximum intensity projection' },
@@ -105,8 +101,12 @@ const CAMERA_TOOLS: CameraToolEntry[] = [
   },
 ];
 
+function iconElement(icon: IconNode): SVGElement {
+  return createElement(icon, { class: 'block size-4' });
+}
+
 function setIcon(element: HTMLElement, icon: IconNode): void {
-  element.replaceChildren(createElement(icon, { class: 'block size-4' }));
+  element.replaceChildren(iconElement(icon));
 }
 
 function setActive(element: HTMLElement, active: boolean): void {
@@ -203,6 +203,10 @@ function setStatus(message: string): void {
   statusEl.textContent = message;
 }
 
+function setErrorStatus(error: unknown, fallback: string): void {
+  setStatus(error instanceof Error ? error.message : fallback);
+}
+
 function nextFrame(): Promise<void> {
   return new Promise((resolve) => requestAnimationFrame(() => resolve()));
 }
@@ -257,10 +261,6 @@ function cancelActiveLoad(): void {
   activeLoad = null;
 }
 
-function markAllDirty(): void {
-  for (const { viewport } of activeViewports) viewport.markDirty();
-}
-
 const SLAB_DRAG_PIXELS = 240;
 
 function formatSlab(thickness: number): string {
@@ -281,7 +281,6 @@ function setSlabPosition(next: number): void {
   const thickness = slabThickness();
   slabValueEl.textContent = formatSlab(thickness);
   for (const { viewport } of activeViewports) viewport.setSlabThickness(thickness);
-  markAllDirty();
 }
 
 function setSlabRange(volume: Volume): void {
@@ -337,7 +336,6 @@ function buildBlendControl(): HTMLElement {
       blendMode = mode;
       for (const { viewport } of activeViewports) viewport.setBlendMode(blendMode);
       refresh();
-      markAllDirty();
     });
     return button;
   });
@@ -353,10 +351,6 @@ function buildSeparator(): HTMLElement {
   const separator = document.createElement('div');
   separator.className = 'h-4 w-px bg-stone-800';
   return separator;
-}
-
-function buildGlobalControls(): void {
-  globalControlsEl.replaceChildren(buildSlabControl(), buildSeparator(), buildBlendControl());
 }
 
 async function streamSlices(
@@ -406,7 +400,7 @@ async function open(files: File[]): Promise<void> {
       headerProgress.request();
     });
   } catch (error) {
-    setStatus(error instanceof Error ? error.message : 'Failed to read DICOM files.');
+    setErrorStatus(error, 'Failed to read DICOM files.');
     return;
   } finally {
     headerProgress.cancel();
@@ -416,7 +410,7 @@ async function open(files: File[]): Promise<void> {
   try {
     engine = await initRenderingEngine();
   } catch (error) {
-    setStatus(error instanceof Error ? error.message : 'Could not start the rendering engine.');
+    setErrorStatus(error, 'Could not start the rendering engine.');
     return;
   }
 
@@ -435,30 +429,21 @@ async function open(files: File[]): Promise<void> {
   activeVolume = volume;
   const [dx, dy, dz] = series.geometry.dims;
 
-  for (const panel of PANELS) {
-    const canvas = document.querySelector<HTMLCanvasElement>(`#${panel.id}`)!;
-    const viewport = engine.createViewport({
-      id: panel.id,
-      canvas,
-      volume,
-      orientation: panel.orientation,
-    });
+  for (const orientation of ORIENTATIONS) {
+    const canvas = document.querySelector<HTMLCanvasElement>(`#${orientation}`)!;
+    const viewport = engine.createViewport({ id: orientation, canvas, volume, orientation });
     viewport.setWindowLevel({ center: series.windowCenter, width: series.windowWidth });
     viewport.setBlendMode(blendMode);
     viewport.setSegmentationAntialiasing(antialiasEnabled);
     viewport.setDebugView(DEBUG_VIEWS[debugViewIndex]!.view);
     activeViewports.push({
       viewport,
-      orientation: panel.orientation,
+      orientation,
       baseNormal: viewport.camera.normal,
       baseUp: viewport.camera.up,
     });
 
-    const observer = new ResizeObserver(() => {
-      engine.resizeViewport(panel.id);
-      viewport.markDirty();
-    });
-    observer.observe(canvas);
+    new ResizeObserver(() => engine.resizeViewport(viewport.id)).observe(canvas);
   }
   setSlabRange(volume);
 
@@ -466,17 +451,14 @@ async function open(files: File[]): Promise<void> {
     if (series.hasTaggedWindow) return;
     const center = (min + max) / 2;
     const width = Math.max(1, max - min);
-    for (const { viewport } of activeViewports) {
-      viewport.setWindowLevel({ center, width });
-      viewport.markDirty();
-    }
+    for (const { viewport } of activeViewports) viewport.setWindowLevel({ center, width });
   };
 
   let completed: boolean;
   try {
     completed = await streamSlices(volume, series, applyAutoWindow);
   } catch (error) {
-    setStatus(error instanceof Error ? error.message : 'Failed to decode DICOM slices.');
+    setErrorStatus(error, 'Failed to decode DICOM slices.');
     return;
   }
   if (!completed) return;
@@ -492,12 +474,11 @@ async function addRandomSegments(count: number): Promise<void> {
   let added = 0;
   while (added < count) {
     const frameStart = performance.now();
-    let last = paintRandomPhantom(activeVolume);
-    added++;
-    while (added < count && performance.now() - frameStart < frameBudgetMs) {
+    let last: PaintedPhantom;
+    do {
       last = paintRandomPhantom(activeVolume);
       added++;
-    }
+    } while (added < count && performance.now() - frameStart < frameBudgetMs);
     setStatus(`Added segment ${last.segment} (${added} / ${count})`);
     await nextFrame();
   }
@@ -510,17 +491,12 @@ function setAntialiasing(enabled: boolean): void {
   for (const { viewport } of activeViewports) viewport.setSegmentationAntialiasing(enabled);
 }
 
-function showDebugView(): void {
-  const { view, name, icon } = DEBUG_VIEWS[debugViewIndex]!;
+function setDebugView(index: number): void {
+  debugViewIndex = index;
+  const { view, name, icon } = DEBUG_VIEWS[index]!;
   debugViewButton.title = `Debug: ${name}`;
   setIcon(debugViewButton, icon);
   setActive(debugViewButton, view !== DebugView.None);
-}
-
-function cycleDebugView(): void {
-  debugViewIndex = (debugViewIndex + 1) % DEBUG_VIEWS.length;
-  showDebugView();
-  const { view } = DEBUG_VIEWS[debugViewIndex]!;
   for (const { viewport } of activeViewports) viewport.setDebugView(view);
 }
 
@@ -534,18 +510,16 @@ function renderTimeFrame(): void {
   requestAnimationFrame(renderTimeFrame);
 }
 
-function filesFrom(input: HTMLInputElement): File[] {
-  return input.files ? [...input.files] : [];
-}
-
-folderInput.addEventListener('change', () => void open(filesFrom(folderInput)));
+folderInput.addEventListener('change', () => void open([...(folderInput.files ?? [])]));
 kebabButton.addEventListener('click', () => setKebab(!kebabEnabled));
 resetButton.addEventListener('click', resetCameras);
 segments50Button.addEventListener('click', () => void addRandomSegments(50));
 segments1000Button.addEventListener('click', () => void addRandomSegments(1000));
 antialiasButton.addEventListener('click', () => setAntialiasing(!antialiasEnabled));
-debugViewButton.addEventListener('click', cycleDebugView);
-folderInput.before(createElement(FolderOpen, { class: 'block size-4' }));
+debugViewButton.addEventListener('click', () =>
+  setDebugView((debugViewIndex + 1) % DEBUG_VIEWS.length),
+);
+folderInput.before(iconElement(FolderOpen));
 setIcon(kebabButton, Orbit);
 setIcon(resetButton, RotateCcw);
 setIcon(segments50Button, SquarePlus);
@@ -553,8 +527,8 @@ setIcon(segments1000Button, CopyPlus);
 setIcon(antialiasButton, Spline);
 setKebab(false);
 setAntialiasing(true);
-showDebugView();
+setDebugView(debugViewIndex);
 buildPrimaryToolButtons();
-buildGlobalControls();
+globalControlsEl.replaceChildren(buildSlabControl(), buildSeparator(), buildBlendControl());
 selectPrimaryTool(primaryToolIndex);
 requestAnimationFrame(renderTimeFrame);

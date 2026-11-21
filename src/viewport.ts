@@ -13,8 +13,8 @@ export class Viewport {
   readonly volume: Volume;
 
   camera: Camera;
-  windowLevel: WindowLevel;
-  blendMode: BlendMode;
+  windowLevel: WindowLevel = { center: 40, width: 400 };
+  blendMode: BlendMode = BlendMode.MIP;
   slabThickness: number;
   segmentationVisible = true;
   segmentationAntialiasing = true;
@@ -27,8 +27,6 @@ export class Viewport {
     this.canvas = canvas;
     this.volume = volume;
     this.camera = camera;
-    this.windowLevel = { center: 40, width: 400 };
-    this.blendMode = BlendMode.MIP;
     this.slabThickness = Math.min(...volume.geometry.spacing);
   }
 

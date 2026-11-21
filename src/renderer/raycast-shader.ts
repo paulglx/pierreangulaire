@@ -90,21 +90,20 @@ fn vs(@builtin(vertex_index) index: u32) -> VertexOut {
   return out;
 }
 
-fn worldToIndex(p: vec3<f32>) -> vec3<f32> {
-  let rel = p - U.origin;
-  return vec3<f32>(
-    dot(rel, U.dirCol0) / U.spacing.x,
-    dot(rel, U.dirCol1) / U.spacing.y,
-    dot(rel, U.dirCol2) / U.spacing.z,
-  );
-}
-
 fn worldDirToIndex(v: vec3<f32>) -> vec3<f32> {
   return vec3<f32>(
     dot(v, U.dirCol0) / U.spacing.x,
     dot(v, U.dirCol1) / U.spacing.y,
     dot(v, U.dirCol2) / U.spacing.z,
   );
+}
+
+fn worldToIndex(p: vec3<f32>) -> vec3<f32> {
+  return worldDirToIndex(p - U.origin);
+}
+
+fn viewPlanePoint(uv: vec2<f32>) -> vec3<f32> {
+  return U.focalPoint + U.right * (uv.x * U.halfWidth) + U.trueUp * (uv.y * U.halfHeight);
 }
 `;
 
@@ -223,7 +222,7 @@ fn fs(in: VertexOut) -> FragOut {
   var out: FragOut;
   out.color = vec4<f32>(0.0, 0.0, 0.0, 1.0);
 
-  let plane = U.focalPoint + U.right * (in.uv.x * U.halfWidth) + U.trueUp * (in.uv.y * U.halfHeight);
+  let plane = viewPlanePoint(in.uv);
   let count = max(u32(U.sampleCount), 1u);
   let lastIndex = f32(count - 1u);
   var qStart = worldToIndex(plane);
@@ -568,9 +567,7 @@ fn resolveAntialiased(px: vec2<f32>, q: vec3<f32>) -> vec4<f32> {
 fn fs(in: VertexOut) -> @location(0) vec4<f32> {
   let px = in.position.xy;
   if (U.segAntialias > 0.5) {
-    let plane = U.focalPoint + U.right * (in.uv.x * U.halfWidth) + U.trueUp * (in.uv.y * U.halfHeight);
-    let q = worldToIndex(plane);
-    return resolveAntialiased(px, q);
+    return resolveAntialiased(px, worldToIndex(viewPlanePoint(in.uv)));
   }
   return resolveAliased(px);
 }

@@ -69,52 +69,37 @@ export function tiledOrigin(
   return { x: x + tile * tileWidth, y, z: z - tile * tileDepth };
 }
 
+interface PoolFormat {
+  readonly texture: GPUTextureFormat;
+  readonly cellTexture: GPUTextureFormat;
+  readonly sampleType: GPUTextureSampleType;
+  readonly texelType: TexelType;
+}
+
+const POOL_FORMATS: Record<VolumeFormat, PoolFormat> = {
+  int16: { texture: 'r16sint', cellTexture: 'rg16sint', sampleType: 'sint', texelType: 'i32' },
+  uint16: { texture: 'r16uint', cellTexture: 'rg16uint', sampleType: 'uint', texelType: 'u32' },
+  uint8: { texture: 'r8uint', cellTexture: 'rg8uint', sampleType: 'uint', texelType: 'u32' },
+  float32: {
+    texture: 'r32float',
+    cellTexture: 'rg32float',
+    sampleType: 'unfilterable-float',
+    texelType: 'f32',
+  },
+};
+
 export function poolTextureFormat(format: VolumeFormat): GPUTextureFormat {
-  switch (format) {
-    case 'int16':
-      return 'r16sint';
-    case 'uint16':
-      return 'r16uint';
-    case 'uint8':
-      return 'r8uint';
-    case 'float32':
-      return 'r32float';
-  }
+  return POOL_FORMATS[format].texture;
 }
 
 export function cellTextureFormat(format: VolumeFormat): GPUTextureFormat {
-  switch (format) {
-    case 'int16':
-      return 'rg16sint';
-    case 'uint16':
-      return 'rg16uint';
-    case 'uint8':
-      return 'rg8uint';
-    case 'float32':
-      return 'rg32float';
-  }
+  return POOL_FORMATS[format].cellTexture;
 }
 
 export function poolSampleType(format: VolumeFormat): GPUTextureSampleType {
-  switch (format) {
-    case 'int16':
-      return 'sint';
-    case 'uint16':
-    case 'uint8':
-      return 'uint';
-    case 'float32':
-      return 'unfilterable-float';
-  }
+  return POOL_FORMATS[format].sampleType;
 }
 
 export function poolTexelType(format: VolumeFormat): TexelType {
-  switch (format) {
-    case 'int16':
-      return 'i32';
-    case 'uint16':
-    case 'uint8':
-      return 'u32';
-    case 'float32':
-      return 'f32';
-  }
+  return POOL_FORMATS[format].texelType;
 }
