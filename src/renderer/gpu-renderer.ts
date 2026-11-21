@@ -1,5 +1,5 @@
 import { bytesPerVoxel, CELL_SIZE } from '../brick-store';
-import type { BlendMode } from '../blend';
+import { BlendMode } from '../blend';
 import type { VolumeFormat, VolumeGeometry } from '../geometry';
 import { dot, type Vec3 } from '../math';
 import { OVERLAP_DEPTH, type SegmentationDirtyRegion } from '../segmentation';
@@ -19,7 +19,7 @@ import {
   unpackSlotEntry,
   type TexelType,
 } from './atlas';
-import { raycastShader, segmentationResolveShader } from './raycast-shader';
+import { raycastShader, segmentationResolveShader, type SegMode } from './raycast-shader';
 import type { Renderer } from './renderer';
 
 const UNIFORM_ROWS = 13;
@@ -57,14 +57,23 @@ interface ViewportResource {
   bindGroupVolumeId: string | null;
   bindGroupSegView: GPUTextureView | null;
   segTarget: SegTarget | null;
+  depthTarget: SegTarget | null;
   resolveBindGroup: GPUBindGroup | null;
   resolveBindGroupVolumeId: string | null;
+  resolveBindGroupSurface: boolean;
   timing: FrameTiming | null;
 }
 
 interface SegTarget {
   texture: GPUTexture;
   view: GPUTextureView;
+}
+
+const SCREEN_TARGET_FORMATS = { segTarget: 'rgba32uint', depthTarget: 'rgba16uint' } as const;
+
+interface ResolveStage {
+  layout: GPUBindGroupLayout;
+  pipeline: GPURenderPipeline;
 }
 
 interface FrameTiming {
@@ -77,8 +86,8 @@ interface FrameTiming {
 export class GPURenderer implements Renderer {
   private device!: GPUDevice;
   private format!: GPUTextureFormat;
-  private resolvePipeline!: GPURenderPipeline;
-  private resolveBindGroupLayout!: GPUBindGroupLayout;
+  private outlineResolve!: ResolveStage;
+  private surfaceResolve!: ResolveStage;
   private emptySegTexture!: GPUTexture;
   private emptySegView!: GPUTextureView;
 
@@ -115,8 +124,18 @@ export class GPURenderer implements Renderer {
     });
     this.emptySegView = this.emptySegTexture.createView();
 
-    const resolveModule = this.device.createShaderModule({ code: segmentationResolveShader() });
-    this.resolveBindGroupLayout = this.device.createBindGroupLayout({
+    this.outlineResolve = this.createResolveStage(false);
+    this.surfaceResolve = this.createResolveStage(true);
+  }
+
+  private createResolveStage(surface: boolean): ResolveStage {
+    const module = this.device.createShaderModule({ code: segmentationResolveShader(surface) });
+    const projected: GPUBindGroupLayoutEntry[] = [1, ...(surface ? [3] : [])].map((binding) => ({
+      binding,
+      visibility: GPUShaderStage.FRAGMENT,
+      texture: { sampleType: 'uint' },
+    }));
+    const layout = this.device.createBindGroupLayout({
       entries: [
         {
           binding: 0,
@@ -124,24 +143,18 @@ export class GPURenderer implements Renderer {
           buffer: { type: 'uniform' },
         },
         {
-          binding: 1,
-          visibility: GPUShaderStage.FRAGMENT,
-          texture: { sampleType: 'uint' },
-        },
-        {
           binding: 2,
           visibility: GPUShaderStage.FRAGMENT,
           buffer: { type: 'read-only-storage' },
         },
+        ...projected,
       ],
     });
-    this.resolvePipeline = this.device.createRenderPipeline({
-      layout: this.device.createPipelineLayout({
-        bindGroupLayouts: [this.resolveBindGroupLayout],
-      }),
-      vertex: { module: resolveModule, entryPoint: 'vs' },
+    const pipeline = this.device.createRenderPipeline({
+      layout: this.device.createPipelineLayout({ bindGroupLayouts: [layout] }),
+      vertex: { module, entryPoint: 'vs' },
       fragment: {
-        module: resolveModule,
+        module,
         entryPoint: 'fs',
         targets: [
           {
@@ -155,6 +168,7 @@ export class GPURenderer implements Renderer {
       },
       primitive: { topology: 'triangle-list' },
     });
+    return { layout, pipeline };
   }
 
   private layoutFor(format: VolumeFormat): GPUBindGroupLayout {
@@ -184,12 +198,12 @@ export class GPURenderer implements Renderer {
     return layout;
   }
 
-  private moduleFor(format: VolumeFormat, segEnabled: boolean): GPUShaderModule {
+  private moduleFor(format: VolumeFormat, segMode: SegMode): GPUShaderModule {
     const texelType = poolTexelType(format);
-    const key = `${texelType}:${segEnabled}`;
+    const key = `${texelType}:${segMode}`;
     const existing = this.modules.get(key);
     if (existing) return existing;
-    const module = this.device.createShaderModule({ code: raycastShader(texelType, segEnabled) });
+    const module = this.device.createShaderModule({ code: raycastShader(texelType, segMode) });
     this.modules.set(key, module);
     return module;
   }
@@ -197,15 +211,16 @@ export class GPURenderer implements Renderer {
   private pipelineFor(
     format: VolumeFormat,
     blendMode: BlendMode,
-    segEnabled: boolean,
+    segMode: SegMode,
     debugView: DebugView,
   ): GPURenderPipeline {
-    const key = `${poolTexelType(format)}:${blendMode}:${segEnabled}:${debugView}`;
+    const key = `${poolTexelType(format)}:${blendMode}:${segMode}:${debugView}`;
     const existing = this.pipelines.get(key);
     if (existing) return existing;
-    const module = this.moduleFor(format, segEnabled);
+    const module = this.moduleFor(format, segMode);
     const targets: GPUColorTargetState[] = [{ format: this.format }];
-    if (segEnabled) targets.push({ format: 'rgba32uint' });
+    if (segMode !== 'hidden') targets.push({ format: SCREEN_TARGET_FORMATS.segTarget });
+    if (segMode === 'surface') targets.push({ format: SCREEN_TARGET_FORMATS.depthTarget });
     const pipeline = this.device.createRenderPipeline({
       layout: this.device.createPipelineLayout({ bindGroupLayouts: [this.layoutFor(format)] }),
       vertex: { module, entryPoint: 'vs' },
@@ -515,8 +530,10 @@ export class GPURenderer implements Renderer {
       bindGroupVolumeId: null,
       bindGroupSegView: null,
       segTarget: null,
+      depthTarget: null,
       resolveBindGroup: null,
       resolveBindGroupVolumeId: null,
+      resolveBindGroupSurface: false,
       timing: this.timestampsSupported ? this.createFrameTiming() : null,
     });
   }
@@ -544,6 +561,7 @@ export class GPURenderer implements Renderer {
     resource.context.unconfigure();
     resource.uniformBuffer.destroy();
     resource.segTarget?.texture.destroy();
+    resource.depthTarget?.texture.destroy();
     if (resource.timing) {
       resource.timing.querySet.destroy();
       resource.timing.resolveBuffer.destroy();
@@ -581,10 +599,18 @@ export class GPURenderer implements Renderer {
           storeOp: 'store',
         },
       ];
-      const segTarget = segEnabled ? this.segTargetFor(resource, canvasTexture) : null;
-      if (segTarget) {
+      const surface = segEnabled && viewport.blendMode === BlendMode.Composite;
+      const segMode: SegMode = surface ? 'surface' : segEnabled ? 'outline' : 'hidden';
+      const segTarget = segEnabled
+        ? this.screenTargetFor(resource, 'segTarget', canvasTexture)
+        : null;
+      const depthTarget = surface
+        ? this.screenTargetFor(resource, 'depthTarget', canvasTexture)
+        : null;
+      for (const target of [segTarget, depthTarget]) {
+        if (!target) continue;
         colorAttachments.push({
-          view: segTarget.view,
+          view: target.view,
           clearValue: { r: 0, g: 0, b: 0, a: 0 },
           loadOp: 'clear',
           storeOp: 'store',
@@ -603,26 +629,31 @@ export class GPURenderer implements Renderer {
           : undefined,
       });
       pass.setPipeline(
-        this.pipelineFor(volumeResource.format, viewport.blendMode, segEnabled, viewport.debugView),
+        this.pipelineFor(volumeResource.format, viewport.blendMode, segMode, viewport.debugView),
       );
       pass.setBindGroup(0, this.bindGroupFor(resource, viewport.volume.id, volumeResource));
       pass.draw(3);
       pass.end();
 
       if (segTarget) {
+        const stage = depthTarget ? this.surfaceResolve : this.outlineResolve;
         if (
           resource.resolveBindGroup === null ||
-          resource.resolveBindGroupVolumeId !== viewport.volume.id
+          resource.resolveBindGroupVolumeId !== viewport.volume.id ||
+          resource.resolveBindGroupSurface !== surface
         ) {
+          const entries: GPUBindGroupEntry[] = [
+            { binding: 0, resource: { buffer: resource.uniformBuffer } },
+            { binding: 1, resource: segTarget.view },
+            { binding: 2, resource: { buffer: volumeResource.labelBuffer } },
+          ];
+          if (depthTarget) entries.push({ binding: 3, resource: depthTarget.view });
           resource.resolveBindGroup = this.device.createBindGroup({
-            layout: this.resolveBindGroupLayout,
-            entries: [
-              { binding: 0, resource: { buffer: resource.uniformBuffer } },
-              { binding: 1, resource: segTarget.view },
-              { binding: 2, resource: { buffer: volumeResource.labelBuffer } },
-            ],
+            layout: stage.layout,
+            entries,
           });
           resource.resolveBindGroupVolumeId = viewport.volume.id;
+          resource.resolveBindGroupSurface = surface;
         }
         const resolvePass = encoder.beginRenderPass({
           colorAttachments: [{ view: canvasView, loadOp: 'load', storeOp: 'store' }],
@@ -630,7 +661,7 @@ export class GPURenderer implements Renderer {
             ? { querySet: timing.querySet, endOfPassWriteIndex: 1 }
             : undefined,
         });
-        resolvePass.setPipeline(this.resolvePipeline);
+        resolvePass.setPipeline(stage.pipeline);
         resolvePass.setBindGroup(0, resource.resolveBindGroup);
         resolvePass.draw(3);
         resolvePass.end();
@@ -679,20 +710,25 @@ export class GPURenderer implements Renderer {
     return resource.bindGroup;
   }
 
-  private segTargetFor(resource: ViewportResource, canvasTexture: GPUTexture): SegTarget {
+  private screenTargetFor(
+    resource: ViewportResource,
+    slot: 'segTarget' | 'depthTarget',
+    canvasTexture: GPUTexture,
+  ): SegTarget {
     const { width, height } = canvasTexture;
-    const current = resource.segTarget;
+    const current = resource[slot];
     if (current?.texture.width === width && current.texture.height === height) return current;
     current?.texture.destroy();
     const texture = this.device.createTexture({
       size: { width, height },
-      format: 'rgba32uint',
+      format: SCREEN_TARGET_FORMATS[slot],
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
     });
-    resource.segTarget = { texture, view: texture.createView() };
+    const target = { texture, view: texture.createView() };
+    resource[slot] = target;
     resource.resolveBindGroup = null;
     resource.resolveBindGroupVolumeId = null;
-    return resource.segTarget;
+    return target;
   }
 
   destroy(): void {

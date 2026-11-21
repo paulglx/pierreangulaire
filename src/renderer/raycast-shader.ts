@@ -1,5 +1,7 @@
 import type { TexelType } from './atlas';
 
+export type SegMode = 'hidden' | 'outline' | 'surface';
+
 const VOLUME_FETCH = /* wgsl */ `
 fn slotCoord(slotEntry: i32) -> vec3<i32> {
   let packed = slotEntry - 1;
@@ -102,17 +104,26 @@ fn worldToIndex(p: vec3<f32>) -> vec3<f32> {
   return worldDirToIndex(p - U.origin);
 }
 
+fn indexDirToWorld(v: vec3<f32>) -> vec3<f32> {
+  return U.dirCol0 * (v.x * U.spacing.x)
+    + U.dirCol1 * (v.y * U.spacing.y)
+    + U.dirCol2 * (v.z * U.spacing.z);
+}
+
 fn viewPlanePoint(uv: vec2<f32>) -> vec3<f32> {
   return U.focalPoint + U.right * (uv.x * U.halfWidth) + U.trueUp * (uv.y * U.halfHeight);
 }
 `;
 
-export function raycastShader(texelType: TexelType, segEnabled: boolean): string {
+export function raycastShader(texelType: TexelType, segMode: SegMode): string {
+  const segEnabled = segMode !== 'hidden';
+  const surface = segMode === 'surface';
   return /* wgsl */ `
 ${SHARED}
 override BLEND_MODE: u32;
 override DEBUG_VIEW: u32;
 const SEG_ENABLED = ${segEnabled};
+const SEG_CAP = ${surface ? 4 : 8}u;
 @group(0) @binding(1) var volume: texture_3d<${texelType}>;
 @group(0) @binding(2) var segmentation: texture_3d<u32>;
 @group(0) @binding(3) var<storage, read> labels: array<vec4<f32>>;
@@ -206,7 +217,10 @@ fn heatColor(heat: f32) -> vec3<f32> {
 struct FragOut {
   @location(0) color: vec4<f32>,
 ${segEnabled ? '  @location(1) segments: vec4<u32>,' : ''}
+${surface ? '  @location(2) depths: vec4<u32>,' : ''}
 };
+
+const DEPTH_ZERO = 32768.0;
 
 fn packSegments(seen: array<u32, 8>) -> vec4<u32> {
   return vec4<u32>(
@@ -254,6 +268,15 @@ fn fs(in: VertexOut) -> FragOut {
   var fetched = 0u;
   var seen: array<u32, 8>;
   var seenCount = 0u;
+${
+  surface
+    ? `  var firstHit = vec4<u32>(0u);
+  let centre = U.origin + indexDirToWorld((U.dims - vec3<f32>(1.0)) * 0.5);
+  let centreDepth = dot(centre - U.focalPoint, U.normal) + U.slabThickness * 0.5;
+  let centreIndex = floor(centreDepth * lastIndex / max(U.slabThickness, 1e-6));
+  let depthBias = DEPTH_ZERO - centreIndex;`
+    : ''
+}
   var lastBrick = vec3<i32>(-2);
   var brickResident = false;
   var brickMin = 0.0;
@@ -265,7 +288,7 @@ fn fs(in: VertexOut) -> FragOut {
   let walkEverything = DEBUG_VIEW == 1u;
 
   for (var i = iLo; i <= iHi; i = i + 1u) {
-    if (imageDone && !walkEverything && (!SEG_ENABLED || seenCount >= 8u)) {
+    if (imageDone && !walkEverything && (!SEG_ENABLED || seenCount >= SEG_CAP)) {
       break;
     }
     let q = qStart + qStep * f32(i);
@@ -294,7 +317,7 @@ fn fs(in: VertexOut) -> FragOut {
       leapLo = vec3<f32>(cc) * U.cellSize;
       leapSize = U.cellSize;
     }
-    let segNeeded = SEG_ENABLED && segOccupied > 0.5 && seenCount < 8u;
+    let segNeeded = SEG_ENABLED && segOccupied > 0.5 && seenCount < SEG_CAP;
 
     if (count > 1u && imageSkip && !segNeeded && !walkEverything) {
       i = max(leapExitIndex(leapLo, leapSize, qStart, qStep), i + 1u) - 1u;
@@ -327,8 +350,9 @@ fn fs(in: VertexOut) -> FragOut {
             known = true;
           }
         }
-        if (!known && seenCount < 8u) {
+        if (!known && seenCount < SEG_CAP) {
           seen[seenCount] = segment;
+${surface ? '          firstHit[seenCount] = u32(clamp(f32(i) + depthBias, 0.0, 65535.0));' : ''}
           seenCount = seenCount + 1u;
         }
       }
@@ -375,13 +399,13 @@ fn fs(in: VertexOut) -> FragOut {
   }
   out.color = vec4<f32>(rgb, 1.0);
 ${segEnabled ? '  out.segments = packSegments(seen);' : ''}
+${surface ? '  out.depths = firstHit;' : ''}
   return out;
 }
 `;
 }
 
-export function segmentationResolveShader(): string {
-  return /* wgsl */ `
+const RESOLVE_SHARED = /* wgsl */ `
 ${SHARED}
 @group(0) @binding(1) var projectedSegments: texture_2d<u32>;
 @group(0) @binding(2) var<storage, read> labels: array<vec4<f32>>;
@@ -389,15 +413,8 @@ ${SHARED}
 const BORDER_ALPHA = 0.9;
 const SEG_ISO = 0.5;
 const SEG_ISO_INNER = 0.82;
-const SEG_BORDER_WIDTH = 1.25;
 const SEG_KERNEL: i32 = 3;
 const SEG_SUPPORT = 3.5;
-
-fn indexDirToWorld(v: vec3<f32>) -> vec3<f32> {
-  return U.dirCol0 * (v.x * U.spacing.x)
-    + U.dirCol1 * (v.y * U.spacing.y)
-    + U.dirCol2 * (v.z * U.spacing.z);
-}
 
 fn planeStep(v: vec3<f32>) -> vec3<f32> {
   let d = worldDirToIndex(v);
@@ -443,6 +460,22 @@ fn containsSegment(ids: vec4<u32>, segment: u32) -> bool {
   return false;
 }
 
+fn nothingNearby(px: vec2<f32>) -> bool {
+  let gateRight = indexOffsetToPixels(planeStep(U.right) * f32(SEG_KERNEL));
+  let gateUp = indexOffsetToPixels(planeStep(U.trueUp) * f32(SEG_KERNEL));
+  return all(segmentsAt(px) == vec4<u32>(0u))
+    && all(segmentsAt(px - gateRight) == vec4<u32>(0u)) && all(segmentsAt(px + gateRight) == vec4<u32>(0u))
+    && all(segmentsAt(px - gateUp) == vec4<u32>(0u)) && all(segmentsAt(px + gateUp) == vec4<u32>(0u));
+}
+
+fn edgeHalfBand() -> f32 {
+  return clamp(0.6 * U.pixelVoxels / SEG_SUPPORT, 0.01, 0.15);
+}
+`;
+
+const OUTLINE_RESOLVE = /* wgsl */ `
+const SEG_BORDER_WIDTH = 1.25;
+
 fn resolveAliased(px: vec2<f32>) -> vec4<f32> {
   let center = segmentsAt(px);
   if (all(center == vec4<u32>(0u))) {
@@ -481,11 +514,7 @@ fn resolveAliased(px: vec2<f32>) -> vec4<f32> {
 fn resolveAntialiased(px: vec2<f32>, q: vec3<f32>) -> vec4<f32> {
   let rightStep = planeStep(U.right);
   let upStep = planeStep(U.trueUp);
-  let gateRight = indexOffsetToPixels(rightStep * f32(SEG_KERNEL));
-  let gateUp = indexOffsetToPixels(upStep * f32(SEG_KERNEL));
-  if (all(segmentsAt(px) == vec4<u32>(0u))
-    && all(segmentsAt(px - gateRight) == vec4<u32>(0u)) && all(segmentsAt(px + gateRight) == vec4<u32>(0u))
-    && all(segmentsAt(px - gateUp) == vec4<u32>(0u)) && all(segmentsAt(px + gateUp) == vec4<u32>(0u))) {
+  if (nothingNearby(px)) {
     return vec4<f32>(0.0);
   }
 
@@ -535,7 +564,7 @@ fn resolveAntialiased(px: vec2<f32>, q: vec3<f32>) -> vec4<f32> {
     return vec4<f32>(0.0);
   }
 
-  let halfBand = clamp(0.6 * U.pixelVoxels / SEG_SUPPORT, 0.01, 0.15);
+  let halfBand = edgeHalfBand();
   var color = vec3<f32>(0.0);
   var alpha = 0.0;
   for (var rank = 0u; rank < 8u; rank = rank + 1u) {
@@ -572,4 +601,156 @@ fn fs(in: VertexOut) -> @location(0) vec4<f32> {
   return resolveAliased(px);
 }
 `;
+
+const SURFACE_RESOLVE = /* wgsl */ `
+@group(0) @binding(3) var projectedDepths: texture_2d<u32>;
+
+const DEPTH_ZERO = 32768.0;
+const SURFACE_LIGHT = vec3<f32>(-0.4, 0.5, -1.0);
+const SURFACE_AMBIENT = 0.3;
+const SURFACE_DIFFUSE = 0.7;
+const SURFACE_SPECULAR = 0.2;
+const SURFACE_SHININESS = 24.0;
+const SURFACE_FOG = 0.4;
+const SURFACE_ALPHA = 0.85;
+const SURFACE_RIDGE = 0.1;
+
+fn depthsAt(px: vec2<f32>) -> vec4<u32> {
+  let dims = vec2<i32>(textureDimensions(projectedDepths));
+  let c = clamp(vec2<i32>(floor(px)), vec2<i32>(0), dims - vec2<i32>(1));
+  return textureLoad(projectedDepths, c, 0);
+}
+
+fn shadeSurface(base: vec3<f32>, slope: vec2<f32>, depth: f32) -> vec3<f32> {
+  let surfaceNormal = normalize(vec3<f32>(slope, -1.0));
+  let light = normalize(SURFACE_LIGHT);
+  let halfway = normalize(light + vec3<f32>(0.0, 0.0, -1.0));
+  let diffuse = max(dot(surfaceNormal, light), 0.0);
+  let specular = pow(max(dot(surfaceNormal, halfway), 0.0), SURFACE_SHININESS);
+  let radius = 0.5 * length(U.dims * U.spacing);
+  let fog = 1.0 - SURFACE_FOG * clamp(0.5 + 0.5 * depth / radius, 0.0, 1.0);
+  return (base * (SURFACE_AMBIENT + SURFACE_DIFFUSE * diffuse) + vec3<f32>(SURFACE_SPECULAR * specular)) * fog;
+}
+
+fn resolveSurface(px: vec2<f32>, q: vec3<f32>) -> vec4<f32> {
+  if (nothingNearby(px)) {
+    return vec4<f32>(0.0);
+  }
+
+  let rightStep = planeStep(U.right);
+  let upStep = planeStep(U.trueUp);
+  let tapSpacing = length(indexDirToWorld(rightStep));
+  let ridge = SURFACE_RIDGE * tapSpacing * tapSpacing;
+  let sampleSpacing = U.slabThickness / max(U.sampleCount - 1.0, 1.0);
+  let centreIds = segmentsAt(px);
+
+  var seen: array<u32, 16>;
+  var positionSum: array<vec3<f32>, 16>;
+  var spreadSum: array<vec3<f32>, 16>;
+  var depthSum: array<vec3<f32>, 16>;
+  var seenCount = 0u;
+  var weightSum = 0.0;
+  let anchor = planeProject(round(q) - q);
+  for (var dy = -SEG_KERNEL; dy <= SEG_KERNEL; dy = dy + 1) {
+    for (var dx = -SEG_KERNEL; dx <= SEG_KERNEL; dx = dx + 1) {
+      let offset = anchor + rightStep * f32(dx) + upStep * f32(dy);
+      let t = dot(offset, offset) / (SEG_SUPPORT * SEG_SUPPORT);
+      if (t >= 1.0) {
+        continue;
+      }
+      let edge = 1.0 - t;
+      let weight = edge * edge;
+      weightSum = weightSum + weight;
+      let tapPx = px + indexOffsetToPixels(offset);
+      let ids = segmentsAt(tapPx);
+      var hits = depthsAt(tapPx);
+      let world = indexDirToWorld(offset);
+      let u = dot(world, U.right);
+      let v = dot(world, U.trueUp);
+      for (var k = 0u; k < 4u; k = k + 1u) {
+        let segment = segmentAt(ids, k);
+        if (segment == 0u) {
+          continue;
+        }
+        var idx = seenCount;
+        for (var p = 0u; p < seenCount; p = p + 1u) {
+          if (seen[p] == segment) {
+            idx = p;
+          }
+        }
+        if (idx == seenCount) {
+          if (seenCount >= 16u) {
+            continue;
+          }
+          seen[seenCount] = segment;
+          positionSum[seenCount] = vec3<f32>(0.0);
+          spreadSum[seenCount] = vec3<f32>(0.0);
+          depthSum[seenCount] = vec3<f32>(0.0);
+          seenCount = seenCount + 1u;
+        }
+        let depth = (f32(hits[k]) - DEPTH_ZERO) * sampleSpacing;
+        positionSum[idx] = positionSum[idx] + weight * vec3<f32>(1.0, u, v);
+        spreadSum[idx] = spreadSum[idx] + weight * vec3<f32>(u * u, u * v, v * v);
+        depthSum[idx] = depthSum[idx] + weight * depth * vec3<f32>(1.0, u, v);
+      }
+    }
+  }
+  if (weightSum <= 0.0) {
+    return vec4<f32>(0.0);
+  }
+
+  let halfBand = edgeHalfBand();
+  var layer: array<vec4<f32>, 16>;
+  var layerDepth: array<f32, 16>;
+  for (var i = 0u; i < seenCount; i = i + 1u) {
+    let segment = seen[i];
+    let covered = positionSum[i].x;
+    let fraction = covered / weightSum;
+    var coverage = smoothstep(SEG_ISO - halfBand, SEG_ISO + halfBand, fraction);
+    var interior = smoothstep(SEG_ISO_INNER - halfBand, SEG_ISO_INNER + halfBand, fraction);
+    if (U.segAntialias < 0.5) {
+      coverage = select(0.0, 1.0, containsSegment(centreIds, segment));
+      interior = coverage * step(SEG_ISO_INNER, fraction);
+    }
+    let contour = max(coverage - interior, 0.0);
+    let mean = positionSum[i].yz / covered;
+    let meanDepth = depthSum[i].x / covered;
+    let uu = spreadSum[i].x / covered - mean.x * mean.x + ridge;
+    let uv = spreadSum[i].y / covered - mean.x * mean.y;
+    let vv = spreadSum[i].z / covered - mean.y * mean.y + ridge;
+    let ud = depthSum[i].y / covered - mean.x * meanDepth;
+    let vd = depthSum[i].z / covered - mean.y * meanDepth;
+    let slope = vec2<f32>(vv * ud - uv * vd, uu * vd - uv * ud) / (uu * vv - uv * uv);
+    let depth = meanDepth - dot(slope, mean);
+    let base = labels[segment].rgb;
+    layer[i] = vec4<f32>(shadeSurface(base, slope, depth), 1.0) * (interior * SURFACE_ALPHA)
+      + vec4<f32>(base, 1.0) * (contour * BORDER_ALPHA);
+    layerDepth[i] = depth;
+  }
+
+  var color = vec3<f32>(0.0);
+  var alpha = 0.0;
+  for (var n = 0u; n < seenCount; n = n + 1u) {
+    var nearest = 0u;
+    for (var i = 1u; i < seenCount; i = i + 1u) {
+      if (layerDepth[i] < layerDepth[nearest]) {
+        nearest = i;
+      }
+    }
+    let transmittance = 1.0 - alpha;
+    color = color + transmittance * layer[nearest].rgb;
+    alpha = alpha + transmittance * layer[nearest].a;
+    layerDepth[nearest] = 1.0e30;
+  }
+  return vec4<f32>(color, alpha);
+}
+
+@fragment
+fn fs(in: VertexOut) -> @location(0) vec4<f32> {
+  return resolveSurface(in.position.xy, worldToIndex(viewPlanePoint(in.uv)));
+}
+`;
+
+export function segmentationResolveShader(surface: boolean): string {
+  return RESOLVE_SHARED + (surface ? SURFACE_RESOLVE : OUTLINE_RESOLVE);
 }
