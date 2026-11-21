@@ -1,4 +1,4 @@
-import { type Segmentation, type Vec3, type Volume, worldExtent } from 'pierreangulaire';
+import type { Vec3 } from 'pierreangulaire';
 
 export interface Phantom {
   readonly name: string;
@@ -9,13 +9,11 @@ export interface Phantom {
   distance(x: number, y: number, z: number): number;
 }
 
-type Mat3 = readonly [Vec3, Vec3, Vec3];
+export type Mat3 = readonly [Vec3, Vec3, Vec3];
 
-const TAU = 2 * Math.PI;
-const CELL = 4;
-const CELL_SIZE: Vec3 = [CELL, CELL, CELL];
+export const CELL = 4;
+export const CELL_VOXELS = CELL * CELL * CELL;
 const CULL_MARGIN = 1.25;
-const cellMask = new Uint8Array(CELL * CELL * CELL);
 
 function sphere(x: number, y: number, z: number, radius: number): number {
   return Math.hypot(x, y, z) - radius;
@@ -176,7 +174,7 @@ function lerp(a: number, b: number, t: number): number {
   return a + (b - a) * t;
 }
 
-function perAxis(f: (axis: 0 | 1 | 2) => number): Vec3 {
+export function perAxis(f: (axis: 0 | 1 | 2) => number): Vec3 {
   return [f(0), f(1), f(2)];
 }
 
@@ -208,53 +206,26 @@ function fbm(x: number, y: number, z: number): number {
   return sum / norm;
 }
 
-function randomRotation(): Mat3 {
-  const u1 = Math.random();
-  const u2 = TAU * Math.random();
-  const u3 = TAU * Math.random();
-  const a = Math.sqrt(1 - u1);
-  const b = Math.sqrt(u1);
-  const x = a * Math.sin(u2);
-  const y = a * Math.cos(u2);
-  const z = b * Math.sin(u3);
-  const w = b * Math.cos(u3);
-  return [
-    [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
-    [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
-    [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
-  ];
-}
-
-export interface PaintedPhantom {
-  readonly segment: number;
-  readonly phantom: Phantom;
-  readonly radiusMm: number;
-}
-
-interface Placement {
-  readonly phantom: Phantom;
+export interface PhantomJob {
+  readonly phantom: number;
   readonly center: Vec3;
   readonly radiusMm: number;
   readonly rotation: Mat3;
   readonly seed: Vec3;
   readonly spacing: Vec3;
-}
-
-interface VoxelBox {
   readonly origin: Vec3;
   readonly size: Vec3;
 }
 
-interface Target {
-  readonly segmentation: Segmentation;
-  readonly segment: number;
+export interface PhantomCells {
+  readonly origins: Int32Array;
+  readonly masks: Uint8Array;
 }
 
-function rasterize(placement: Placement, box: VoxelBox, target: Target): void {
-  const { phantom, center, radiusMm, rotation, seed, spacing } = placement;
+export function rasterize(job: PhantomJob): PhantomCells {
+  const { center, radiusMm, rotation, seed, spacing, origin, size } = job;
+  const phantom = PHANTOMS[job.phantom]!;
   const { halfExtent, roughness, grain } = phantom;
-  const { origin, size } = box;
-  const { segmentation, segment } = target;
   const [w, h, d] = size;
   const cellHalfDiagonal =
     (Math.hypot(CELL * spacing[0], CELL * spacing[1], CELL * spacing[2]) / 2 / radiusMm) *
@@ -291,13 +262,13 @@ function rasterize(placement: Placement, box: VoxelBox, target: Target): void {
     );
   };
 
-  const paintCell = (ci: number, cj: number, ck: number): void => {
-    segmentation.paintMask(
-      [origin[0] + ci, origin[1] + cj, origin[2] + ck],
-      CELL_SIZE,
-      cellMask,
-      segment,
-    );
+  const boxCells = Math.ceil(w / CELL) * Math.ceil(h / CELL) * Math.ceil(d / CELL);
+  const origins = new Int32Array(boxCells * 3);
+  const masks = new Uint8Array(boxCells * CELL_VOXELS);
+  let painted = 0;
+  const keepCell = (ci: number, cj: number, ck: number): void => {
+    origins.set([origin[0] + ci, origin[1] + cj, origin[2] + ck], painted * 3);
+    painted++;
   };
 
   for (let ck = 0; ck < d; ck += CELL) {
@@ -314,53 +285,28 @@ function rasterize(placement: Placement, box: VoxelBox, target: Target): void {
         if (Math.abs(cz) > cullExtent[2]) continue;
         const centerDistance = phantom.distance(cx, cy, cz);
         if (centerDistance > cullDistance) continue;
+        const mask = painted * CELL_VOXELS;
         if (centerDistance < -cullDistance) {
-          cellMask.fill(1);
-          paintCell(ci, cj, ck);
+          masks.fill(1, mask, mask + CELL_VOXELS);
+          keepCell(ci, cj, ck);
           continue;
         }
-        cellMask.fill(0);
         let any = false;
         for (let k = 0; k < CELL; k++) {
           for (let j = 0; j < CELL; j++) {
             for (let i = 0; i < CELL; i++) {
               if (!inside(ci + i, cj + j, ck + k)) continue;
-              cellMask[i + (j + k * CELL) * CELL] = 1;
+              masks[mask + i + (j + k * CELL) * CELL] = 1;
               any = true;
             }
           }
         }
-        if (any) paintCell(ci, cj, ck);
+        if (any) keepCell(ci, cj, ck);
       }
     }
   }
-}
-
-export function paintRandomPhantom(volume: Volume): PaintedPhantom {
-  const { geometry, segmentation } = volume;
-  const segment = Math.min(65535, (segmentation.segmentsPresent().at(-1) ?? 0) + 1);
-  const phantom = PHANTOMS[Math.floor(Math.random() * PHANTOMS.length)]!;
-  const radiusMm =
-    Math.min(...worldExtent(geometry)) * (0.012 + Math.random() * 0.02) * phantom.scale;
-  const { dims, spacing } = geometry;
-  const center: Vec3 = [
-    dims[0] * (0.1 + Math.random() * 0.8),
-    dims[1] * (0.1 + Math.random() * 0.8),
-    dims[2] * (0.1 + Math.random() * 0.8),
-  ];
-  const rotation = randomRotation();
-  const seed: Vec3 = [Math.random() * 1e3, Math.random() * 1e3, Math.random() * 1e3];
-  const reach = Math.hypot(...phantom.halfExtent) * radiusMm;
-
-  const origin = perAxis((a) => Math.max(0, Math.floor(center[a] - reach / spacing[a])));
-  const end = perAxis((a) => Math.min(dims[a] - 1, Math.ceil(center[a] + reach / spacing[a])));
-  const size = perAxis((a) => end[a] - origin[a] + 1);
-  if (size.some((n) => n <= 0)) return { segment, phantom, radiusMm };
-
-  rasterize(
-    { phantom, center, radiusMm, rotation, seed, spacing },
-    { origin, size },
-    { segmentation, segment },
-  );
-  return { segment, phantom, radiusMm };
+  return {
+    origins: origins.slice(0, painted * 3),
+    masks: masks.slice(0, painted * CELL_VOXELS),
+  };
 }

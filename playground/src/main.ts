@@ -37,7 +37,7 @@ import {
   ZoomIn,
 } from 'lucide';
 import { decodeSeries, openSeries, type Series, type SliceLoad } from './dicom';
-import { type PaintedPhantom, paintRandomPhantom } from './phantoms';
+import { paintRandomPhantoms } from './phantom-pool';
 import './style.css';
 
 const statusEl = document.querySelector<HTMLDivElement>('#status')!;
@@ -116,6 +116,9 @@ function setActive(element: HTMLElement, active: boolean): void {
 
 let primaryToolIndex = 2;
 let toolEngine: RenderingEngine | null = null;
+const resizeObserver = new ResizeObserver((entries) => {
+  for (const { target } of entries) toolEngine?.resizeViewport(target.id);
+});
 const primaryToolButtons: HTMLButtonElement[] = [];
 
 interface ActiveViewport {
@@ -205,10 +208,6 @@ function setStatus(message: string): void {
 
 function setErrorStatus(error: unknown, fallback: string): void {
   setStatus(error instanceof Error ? error.message : fallback);
-}
-
-function nextFrame(): Promise<void> {
-  return new Promise((resolve) => requestAnimationFrame(() => resolve()));
 }
 
 function oncePerFrame(callback: () => void): { request(): void; cancel(): void } {
@@ -442,8 +441,6 @@ async function open(files: File[]): Promise<void> {
       baseNormal: viewport.camera.normal,
       baseUp: viewport.camera.up,
     });
-
-    new ResizeObserver(() => engine.resizeViewport(viewport.id)).observe(canvas);
   }
   setSlabRange(volume);
 
@@ -466,21 +463,20 @@ async function open(files: File[]): Promise<void> {
 }
 
 async function addRandomSegments(count: number): Promise<void> {
-  if (!activeVolume) {
+  const volume = activeVolume;
+  if (!volume) {
     setStatus('Open a volume before adding segments.');
     return;
   }
-  const frameBudgetMs = 8;
-  let added = 0;
-  while (added < count) {
-    const frameStart = performance.now();
-    let last: PaintedPhantom;
-    do {
-      last = paintRandomPhantom(activeVolume);
-      added++;
-    } while (added < count && performance.now() - frameStart < frameBudgetMs);
-    setStatus(`Added segment ${last.segment} (${added} / ${count})`);
-    await nextFrame();
+  try {
+    await paintRandomPhantoms(
+      volume,
+      count,
+      () => activeVolume === volume,
+      (segment, painted) => setStatus(`Added segment ${segment} (${painted} / ${count})`),
+    );
+  } catch (error) {
+    setErrorStatus(error, 'Failed to add segments.');
   }
 }
 
@@ -531,4 +527,7 @@ setDebugView(debugViewIndex);
 buildPrimaryToolButtons();
 globalControlsEl.replaceChildren(buildSlabControl(), buildSeparator(), buildBlendControl());
 selectPrimaryTool(primaryToolIndex);
+for (const orientation of ORIENTATIONS) {
+  resizeObserver.observe(document.querySelector<HTMLCanvasElement>(`#${orientation}`)!);
+}
 requestAnimationFrame(renderTimeFrame);
