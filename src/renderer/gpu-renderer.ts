@@ -41,7 +41,6 @@ interface VolumeResource {
   pageTexture: GPUTexture;
   pageView: GPUTextureView;
   pageData: Int32Array;
-  segOccupancy: Uint8Array;
   segAtlas: GPUTexture | null;
   segAtlasView: GPUTextureView | null;
   segSlotCount: number;
@@ -293,7 +292,6 @@ export class GPURenderer implements Renderer {
       pageTexture,
       pageView: pageTexture.createView(),
       pageData: new Int32Array(brickCount),
-      segOccupancy: new Uint8Array(brickCount),
       segAtlas: null,
       segAtlasView: null,
       segSlotCount: 0,
@@ -323,60 +321,54 @@ export class GPURenderer implements Renderer {
     }
   }
 
-  uploadBands(volume: Volume, bands: number[]): void {
+  uploadBand(volume: Volume, bz: number): void {
     const resource = this.volumes.get(volume.id);
     if (!resource) return;
     const [nbx, nby] = volume.store.bricksPerAxis;
     const texelBytes = bytesPerVoxel(volume.format);
     const [dx, dy] = volume.geometry.dims;
     const cellWidth = Math.ceil(dx / CELL_SIZE);
-    for (const bz of bands) {
-      const band = volume.store.readBand(bz);
-      for (let s = 0; s < band.slices.length; s++) {
-        this.device.queue.writeTexture(
-          {
-            texture: resource.pool,
-            origin: tiledOrigin([0, 0, band.z + s], resource.tileDepth, dx),
-          },
-          band.slices[s]!,
-          { bytesPerRow: dx * texelBytes, rowsPerImage: dy },
-          { width: dx, height: dy, depthOrArrayLayers: 1 },
-        );
-      }
-      const [cx, cy, cz] = band.cellGrid;
+    const band = volume.store.readBand(bz);
+    for (let s = 0; s < band.slices.length; s++) {
       this.device.queue.writeTexture(
         {
-          texture: resource.cellTexture,
-          origin: tiledOrigin(
-            [0, 0, band.z / CELL_SIZE],
-            resource.tileDepth / CELL_SIZE,
-            cellWidth,
-          ),
+          texture: resource.pool,
+          origin: tiledOrigin([0, 0, band.z + s], resource.tileDepth, dx),
         },
-        band.cellRanges,
-        { bytesPerRow: cx * texelBytes * 2, rowsPerImage: cy },
-        { width: cx, height: cy, depthOrArrayLayers: cz },
-      );
-      const firstBrick = bz * nbx * nby;
-      for (let b = 0; b < nbx * nby; b++) {
-        const lo = applyRescale(volume.rescale, band.brickRanges[b * 2]!);
-        const hi = applyRescale(volume.rescale, band.brickRanges[b * 2 + 1]!);
-        const texel = (firstBrick + b) * RANGE_FLOATS;
-        resource.rangeData[texel] = Math.min(lo, hi);
-        resource.rangeData[texel + 1] = Math.max(lo, hi);
-        resource.rangeData[texel + 3] = 1;
-      }
-      this.device.queue.writeTexture(
-        { texture: resource.rangeTexture, origin: { x: 0, y: 0, z: bz } },
-        resource.rangeData,
-        {
-          offset: firstBrick * RANGE_FLOATS * 4,
-          bytesPerRow: nbx * RANGE_FLOATS * 4,
-          rowsPerImage: nby,
-        },
-        { width: nbx, height: nby, depthOrArrayLayers: 1 },
+        band.slices[s]!,
+        { bytesPerRow: dx * texelBytes, rowsPerImage: dy },
+        { width: dx, height: dy, depthOrArrayLayers: 1 },
       );
     }
+    const [cx, cy, cz] = band.cellGrid;
+    this.device.queue.writeTexture(
+      {
+        texture: resource.cellTexture,
+        origin: tiledOrigin([0, 0, band.z / CELL_SIZE], resource.tileDepth / CELL_SIZE, cellWidth),
+      },
+      band.cellRanges,
+      { bytesPerRow: cx * texelBytes * 2, rowsPerImage: cy },
+      { width: cx, height: cy, depthOrArrayLayers: cz },
+    );
+    const firstBrick = bz * nbx * nby;
+    for (let b = 0; b < nbx * nby; b++) {
+      const lo = applyRescale(volume.rescale, band.brickRanges[b * 2]!);
+      const hi = applyRescale(volume.rescale, band.brickRanges[b * 2 + 1]!);
+      const texel = (firstBrick + b) * RANGE_FLOATS;
+      resource.rangeData[texel] = Math.min(lo, hi);
+      resource.rangeData[texel + 1] = Math.max(lo, hi);
+      resource.rangeData[texel + 3] = 1;
+    }
+    this.device.queue.writeTexture(
+      { texture: resource.rangeTexture, origin: { x: 0, y: 0, z: bz } },
+      resource.rangeData,
+      {
+        offset: firstBrick * RANGE_FLOATS * 4,
+        bytesPerRow: nbx * RANGE_FLOATS * 4,
+        rowsPerImage: nby,
+      },
+      { width: nbx, height: nby, depthOrArrayLayers: 1 },
+    );
   }
 
   uploadSegmentationRegions(volume: Volume, regions: readonly SegmentationDirtyRegion[]): void {
@@ -389,7 +381,6 @@ export class GPURenderer implements Renderer {
     }
     this.ensureSegAtlasCapacity(resource, brickSize, slotsNeeded);
     const grid = volume.segmentation.bricksPerAxis;
-    const changed: number[] = [];
     for (const region of regions) {
       const index = region.brick;
       const brick = volume.segmentation.readBrick(index);
@@ -420,23 +411,8 @@ export class GPURenderer implements Renderer {
         { width: region.size[0], height: region.size[1], depthOrArrayLayers: region.size[2] },
       );
       const occupied = volume.segmentation.brickOccupied(index) ? 1 : 0;
-      if (resource.segOccupancy[index] !== occupied) {
-        resource.segOccupancy[index] = occupied;
-        changed.push(index);
-      }
-    }
-    if (changed.length === 0) return;
-    const affected = new Set<number>();
-    for (const index of changed) {
-      for (const neighbor of brickNeighborhood(grid, index)) affected.add(neighbor);
-    }
-    for (const index of affected) {
-      let dilated = 0;
-      for (const neighbor of brickNeighborhood(grid, index)) {
-        dilated = Math.max(dilated, resource.segOccupancy[neighbor]!);
-      }
-      if (resource.rangeData[index * RANGE_FLOATS + 2] !== dilated) {
-        resource.rangeData[index * RANGE_FLOATS + 2] = dilated;
+      if (resource.rangeData[index * RANGE_FLOATS + 2] !== occupied) {
+        resource.rangeData[index * RANGE_FLOATS + 2] = occupied;
         this.writeRangeTexel(resource, grid, index);
       }
     }
@@ -772,20 +748,6 @@ function brickTexel(
     y: Math.floor(index / nbx) % nby,
     z: Math.floor(index / (nbx * nby)),
   };
-}
-
-function brickNeighborhood(grid: readonly [number, number, number], index: number): number[] {
-  const [nbx, nby, nbz] = grid;
-  const { x: bx, y: by, z: bz } = brickTexel(grid, index);
-  const out: number[] = [];
-  for (let z = Math.max(0, bz - 1); z <= Math.min(nbz - 1, bz + 1); z++) {
-    for (let y = Math.max(0, by - 1); y <= Math.min(nby - 1, by + 1); y++) {
-      for (let x = Math.max(0, bx - 1); x <= Math.min(nbx - 1, bx + 1); x++) {
-        out.push(x + y * nbx + z * nbx * nby);
-      }
-    }
-  }
-  return out;
 }
 
 function texture3dEntry(

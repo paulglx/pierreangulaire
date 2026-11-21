@@ -131,9 +131,13 @@ const SEG_CAP = ${surface ? 4 : 8}u;
 @group(0) @binding(5) var segPageTable: texture_3d<i32>;
 @group(0) @binding(6) var cellRange: texture_3d<${texelType}>;
 ${VOLUME_FETCH}
-fn slotsAt(q: vec3<f32>) -> vec4<u32> {
+fn segVoxel(q: vec3<f32>) -> vec3<i32> {
   let maxIndex = vec3<i32>(U.dims) - vec3<i32>(1);
-  let c = clamp(vec3<i32>(round(q)), vec3<i32>(0), maxIndex);
+  return clamp(vec3<i32>(round(q)), vec3<i32>(0), maxIndex);
+}
+
+fn slotsAt(q: vec3<f32>) -> vec4<u32> {
+  let c = segVoxel(q);
   let brickSize = i32(U.brickSize);
   let bc = c / brickSize;
   let slotEntry = textureLoad(segPageTable, bc, 0).x;
@@ -173,9 +177,9 @@ fn gateClosed(rangeMin: f32, rangeMax: f32, maxValue: f32, minValue: f32, window
   return false;
 }
 
-fn leapExitIndex(lo: vec3<f32>, size: f32, qStart: vec3<f32>, qStep: vec3<f32>) -> u32 {
+fn leapExitIndex(lo: vec3<f32>, hi: vec3<f32>, qStart: vec3<f32>, qStep: vec3<f32>) -> u32 {
   let moving = abs(qStep) > vec3<f32>(1e-6);
-  let exitFace = select(lo, lo + vec3<f32>(size), qStep > vec3<f32>(0.0));
+  let exitFace = select(lo, hi, qStep > vec3<f32>(0.0));
   let safeStep = select(vec3<f32>(1.0), qStep, moving);
   let tAxis = select(vec3<f32>(1.0e30), (exitFace - qStart) / safeStep, moving);
   let tExit = min(min(tAxis.x, tAxis.y), tAxis.z);
@@ -281,7 +285,8 @@ ${
   var brickResident = false;
   var brickMin = 0.0;
   var brickMax = 0.0;
-  var segOccupied = 0.0;
+  var lastSegBrick = vec3<i32>(-2);
+  var segOccupied = false;
   var lastCell = vec3<i32>(-2);
   var cell = vec2<f32>(0.0);
   var debugAlpha = 0.0;
@@ -298,7 +303,6 @@ ${
       let r = textureLoad(brickRange, bc, 0);
       brickMin = r.x;
       brickMax = r.y;
-      segOccupied = r.z;
       brickResident = r.w > 0.5;
       lastBrick = bc;
     }
@@ -306,7 +310,7 @@ ${
     var imageSkip = !brickResident || imageDone
       || gateClosed(brickMin, brickMax, maxValue, minValue, windowLow);
     var leapLo = vec3<f32>(bc) * U.brickSize;
-    var leapSize = U.brickSize;
+    var leapHi = leapLo + vec3<f32>(U.brickSize);
     if (!imageSkip) {
       let cc = cellCoord(q);
       if (any(cc != lastCell)) {
@@ -315,12 +319,22 @@ ${
       }
       imageSkip = gateClosed(cell.x, cell.y, maxValue, minValue, windowLow);
       leapLo = vec3<f32>(cc) * U.cellSize;
-      leapSize = U.cellSize;
+      leapHi = leapLo + vec3<f32>(U.cellSize);
     }
-    let segNeeded = SEG_ENABLED && segOccupied > 0.5 && seenCount < SEG_CAP;
+    if (SEG_ENABLED) {
+      let sb = segVoxel(q) / i32(U.brickSize);
+      if (any(sb != lastSegBrick)) {
+        segOccupied = textureLoad(brickRange, sb, 0).z > 0.5;
+        lastSegBrick = sb;
+      }
+      let segLo = vec3<f32>(sb) * U.brickSize - vec3<f32>(0.5);
+      leapLo = max(leapLo, segLo);
+      leapHi = min(leapHi, segLo + vec3<f32>(U.brickSize));
+    }
+    let segNeeded = SEG_ENABLED && segOccupied && seenCount < SEG_CAP;
 
     if (count > 1u && imageSkip && !segNeeded && !walkEverything) {
-      i = max(leapExitIndex(leapLo, leapSize, qStart, qStep), i + 1u) - 1u;
+      i = max(leapExitIndex(leapLo, leapHi, qStart, qStep), i + 1u) - 1u;
       continue;
     }
 

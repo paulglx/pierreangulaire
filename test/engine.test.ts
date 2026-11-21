@@ -25,7 +25,7 @@ function fakeRenderer() {
     destroyViewport: vi.fn((_id: string) => {}),
     onVolumeCreated: vi.fn((_volume: Volume) => {}),
     onVolumeDestroyed: vi.fn((_id: string) => {}),
-    uploadBands: vi.fn((_volume: Volume, _bands: number[]) => {}),
+    uploadBand: vi.fn((_volume: Volume, _bz: number) => {}),
     uploadSegmentationRegions: vi.fn(
       (_volume: Volume, _regions: readonly SegmentationDirtyRegion[]) => {},
     ),
@@ -111,8 +111,34 @@ test('segmentation edits upload dirty bricks and re-render the viewports', async
   expect(renderer.uploadSegmentationRegions).toHaveBeenCalledWith(volume, [
     { brick: 0, offset: [2, 2, 2], size: [5, 5, 5] },
   ]);
-  expect(renderer.uploadBands).not.toHaveBeenCalled();
+  expect(renderer.uploadBand).not.toHaveBeenCalled();
   expect(renderer.render).toHaveBeenCalledWith([viewport]);
+});
+
+test('each frame uploads at most one resident band across all volumes', async () => {
+  const renderer = fakeRenderer();
+  const engine = await RenderingEngine.create({ brickSize: 4 }, renderer);
+  const deep = { ...geometry, dims: [4, 4, 8] as const };
+  const first = engine.createVolume(deep, 'int16');
+  const second = engine.createVolume(deep, 'int16');
+  const viewport = engine.createViewport({ id: 'vp', canvas: fakeCanvas(), volume: second });
+  for (let k = 7; k >= 0; k--) first.writeSlice(k, new Int16Array(16));
+  for (let k = 0; k < 4; k++) second.writeSlice(k, new Int16Array(16));
+
+  const uploads: [Volume, number][] = [];
+  for (let frame = 0; frame < 4; frame++) {
+    viewport.dirty = false;
+    frames.at(-1)!(0);
+    uploads.push(...(renderer.uploadBand.mock.calls.slice(uploads.length) as [Volume, number][]));
+    expect(uploads).toHaveLength(Math.min(frame + 1, 3));
+    expect(viewport.dirty).toBe(false);
+    expect(renderer.render).toHaveBeenCalledTimes(frame < 2 ? 0 : 1);
+  }
+  expect(uploads).toEqual([
+    [first, 1],
+    [first, 0],
+    [second, 0],
+  ]);
 });
 
 test('resizeViewport resizes the canvas and redraws it synchronously', async () => {

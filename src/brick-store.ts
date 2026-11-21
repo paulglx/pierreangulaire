@@ -125,10 +125,10 @@ export class BrickStore {
     }
   }
 
-  takeDirtyBands(): number[] {
-    const out = [...this.dirtyBands];
-    this.dirtyBands.clear();
-    return out;
+  takeDirtyBand(): number | undefined {
+    const [band] = this.dirtyBands;
+    if (band !== undefined) this.dirtyBands.delete(band);
+    return band;
   }
 
   readBand(bz: number): BandRegion {

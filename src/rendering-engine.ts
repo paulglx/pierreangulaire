@@ -112,12 +112,16 @@ export class RenderingEngine {
   }
 
   private uploadDirtyVoxels(): void {
+    let bandUploaded = false;
     for (const volume of this.volumes.values()) {
-      const dirty = volume.store.takeDirtyBands();
-      if (dirty.length > 0) this.renderer.uploadBands(volume, dirty);
+      const band = bandUploaded ? undefined : volume.store.takeDirtyBand();
+      if (band !== undefined) {
+        this.renderer.uploadBand(volume, band);
+        bandUploaded = true;
+      }
       const segDirty = volume.segmentation.takeDirtyRegions();
       if (segDirty.length > 0) this.renderer.uploadSegmentationRegions(volume, segDirty);
-      if (dirty.length === 0 && segDirty.length === 0) continue;
+      if (band === undefined && segDirty.length === 0) continue;
       for (const viewport of this.viewports.values()) {
         if (viewport.volume.id === volume.id) viewport.markDirty();
       }

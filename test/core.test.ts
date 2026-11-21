@@ -43,11 +43,11 @@ test('bricks flip to resident band by band as slices arrive', () => {
   for (let k = 1; k < 4; k++) store.writeSlice(k, plane);
   expect(store.brickStateAt(0)).toBe(BrickState.Resident);
   expect(store.brickStateAt(1)).toBe(BrickState.Absent);
-  expect(store.takeDirtyBands()).toEqual([0]);
+  expect(store.takeDirtyBand()).toBe(0);
 
   for (let k = 4; k < 8; k++) store.writeSlice(k, plane);
   expect(store.brickStateAt(1)).toBe(BrickState.Resident);
-  expect(store.takeDirtyBands()).toEqual([1]);
+  expect(store.takeDirtyBand()).toBe(1);
 
   expect(store.sampleVoxel(2, 2, 6)).toBe(7);
   expect(store.sampleVoxel(99, 0, 0)).toBeNaN();
@@ -142,8 +142,8 @@ test('int16 store keeps the slices it is handed and exposes them band by band', 
 
   expect(store.sampleVoxel(5, 3, 2)).toBe(211);
   expect(store.sampleVoxel(4, 0, 1)).toBe(92);
-  expect(store.takeDirtyBands()).toEqual([0]);
-  expect(store.takeDirtyBands()).toEqual([]);
+  expect(store.takeDirtyBand()).toBe(0);
+  expect(store.takeDirtyBand()).toBeUndefined();
 
   const band = store.readBand(0);
   expect(band.z).toBe(0);
