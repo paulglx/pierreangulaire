@@ -115,6 +115,25 @@ test('segmentation edits upload dirty bricks and re-render the viewports', async
   expect(renderer.render).toHaveBeenCalledWith([viewport]);
 });
 
+test('resizeViewport resizes the canvas and redraws it synchronously', async () => {
+  const renderer = fakeRenderer();
+  const engine = await RenderingEngine.create({}, renderer);
+  const volume = engine.createVolume(geometry, 'int16');
+  const canvas = fakeCanvas();
+  const viewport = engine.createViewport({ id: 'vp', canvas, volume });
+  (canvas as { clientWidth: number }).clientWidth = 512;
+
+  engine.resizeViewport('vp');
+
+  expect(canvas.width).toBe(512);
+  expect(renderer.resizeViewport).toHaveBeenCalledWith(viewport);
+  expect(renderer.render).toHaveBeenCalledWith([viewport]);
+  expect(viewport.dirty).toBe(false);
+
+  engine.resizeViewport('nope');
+  expect(renderer.render).toHaveBeenCalledOnce();
+});
+
 test('destroy stops the loop, tears down the renderer, and clears state', async () => {
   const renderer = fakeRenderer();
   const engine = await RenderingEngine.create({}, renderer);

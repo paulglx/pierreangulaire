@@ -232,7 +232,7 @@ The image appearance is window/level only (window width and window center), appl
 
 ### 7.5 Render loop
 
-The loop lives in TypeScript. Viewports carry dirty flags. Each frame, the `RenderingEngine` renders the dirty viewports through the active renderer. Brick arrivals and state changes set dirty flags. The loop is stopped on engine teardown (§10).
+The loop lives in TypeScript. Viewports carry dirty flags. Each frame, the `RenderingEngine` renders the dirty viewports through the active renderer. Brick arrivals and state changes set dirty flags. A resize is the exception: changing a canvas's size clears it, and resize notifications are delivered after the frame's render callback, so the engine redraws the resized viewport synchronously in the same call rather than waiting for the next frame — a cleared canvas is never presented. The loop is stopped on engine teardown (§10).
 
 ---
 

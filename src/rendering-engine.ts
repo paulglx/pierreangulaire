@@ -98,7 +98,7 @@ export class RenderingEngine {
     if (!viewport) return;
     this.ensureCanvasSize(viewport.canvas);
     this.renderer.resizeViewport(viewport);
-    viewport.markDirty();
+    this.render([id]);
   }
 
   render(ids?: readonly string[]): void {
