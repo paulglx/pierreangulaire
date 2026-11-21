@@ -243,7 +243,15 @@ export async function openSeries(
   };
 }
 
+function centerOutOrder(count: number): number[] {
+  const center = (count - 1) / 2;
+  return Array.from({ length: count }, (_, index) => index).toSorted(
+    (a, b) => Math.abs(a - center) - Math.abs(b - center),
+  );
+}
+
 export function decodeSeries(series: Series, onSlice: (slice: DecodedSlice) => void): SliceLoad {
+  const order = centerOutOrder(series.sliceCount);
   const workerCount = Math.max(
     1,
     Math.min(navigator.hardwareConcurrency || 4, MAX_DECODE_WORKERS, series.sliceCount),
@@ -270,7 +278,7 @@ export function decodeSeries(series: Series, onSlice: (slice: DecodedSlice) => v
     };
     const dispatch = (worker: Worker): void => {
       if (next >= series.sliceCount) return;
-      const index = next++;
+      const index = order[next++]!;
       const request: SliceRequest = {
         ...series.sources[index]!,
         index,
