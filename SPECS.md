@@ -411,16 +411,3 @@ The published artifact is `dist/` (`index.js` + `index.d.ts`).
 | Segmentation visibility    | Visible              |
 | Slab thickness             | One voxel            |
 | Debug view                 | None                 |
-
----
-
-## 16. Implementation status
-
-Not built yet:
-
-- The segmentation editor: active segment, erase, stroke grouping, undo/redo. Sphere and voxel-mask paint are exposed on the segmentation meanwhile.
-- The segmentation editing and creation tools.
-- The `CrosshairsTool`.
-- The annotation tools and the SVG overlay.
-- Scheduler prioritization: bands are uploaded in completion order.
-- Interaction frames: every frame is rendered as a settled frame.
