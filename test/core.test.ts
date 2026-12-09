@@ -43,9 +43,11 @@ test('bricks flip to resident band by band as slices arrive', () => {
   for (let k = 1; k < 4; k++) store.writeSlice(k, plane);
   expect(store.brickStateAt(0)).toBe(BrickState.Resident);
   expect(store.brickStateAt(1)).toBe(BrickState.Absent);
-  expect(store.takeDirtyBand()).toBe(0);
+  expect(store.takeDirtyBand()).toBeUndefined();
 
-  for (let k = 4; k < 8; k++) store.writeSlice(k, plane);
+  store.writeSlice(4, plane);
+  expect(store.takeDirtyBand()).toBe(0);
+  for (let k = 5; k < 8; k++) store.writeSlice(k, plane);
   expect(store.brickStateAt(1)).toBe(BrickState.Resident);
   expect(store.takeDirtyBand()).toBe(1);
 
@@ -151,8 +153,8 @@ test('int16 store keeps the slices it is handed and exposes them band by band', 
   expect(band.slices[0]).toBe(planes[0]);
   expect(band.cellGrid).toEqual([2, 1, 1]);
   expect(band.cellRanges).toBeInstanceOf(Int16Array);
-  expect([...band.cellRanges]).toEqual([-12, 209, -8, 211]);
-  expect([...band.brickRanges]).toEqual([-12, 209, -8, 211]);
+  expect([...band.cellRanges]).toEqual([-12, 210, -8, 211]);
+  expect([...band.brickRanges]).toEqual([-12, 210, -8, 211]);
 });
 
 test('slices of another type or the wrong length are converted or rejected', () => {
@@ -172,7 +174,7 @@ test('slices of another type or the wrong length are converted or rejected', () 
   expect(() => store.writeSlice(0, new Int16Array(3))).toThrow(/expected 4/);
 });
 
-test('a band that is not resident cannot be read', () => {
+test('a band that is not renderable cannot be read', () => {
   const geometry: VolumeGeometry = {
     dims: [2, 2, 3],
     spacing: [1, 1, 1],
@@ -184,7 +186,7 @@ test('a band that is not resident cannot be read', () => {
   expect(store.brickStateAt(0)).toBe(BrickState.Loading);
   expect(store.sampleVoxel(0, 0, 0)).toBeNaN();
   expect(store.sampleVoxel(0, 0, 1)).toBe(0);
-  expect(() => store.readBand(0)).toThrow(/not resident/);
+  expect(() => store.readBand(0)).toThrow(/not renderable/);
 });
 
 test('brick size must be a multiple of the cell size', () => {
@@ -197,7 +199,7 @@ test('brick size must be a multiple of the cell size', () => {
   expect(() => new BrickStore(geometry, 'uint8', 6)).toThrow(/multiple of the cell size/);
 });
 
-test('band cell ranges cover each 4³ cell, partial cells at the volume edge, and reduce per brick', () => {
+test('band cell ranges cover each cell and the voxel plane past its far faces, and reduce per brick', () => {
   const geometry: VolumeGeometry = {
     dims: [9, 4, 5],
     spacing: [1, 1, 1],
@@ -214,7 +216,7 @@ test('band cell ranges cover each 4³ cell, partial cells at the volume edge, an
   const band = store.readBand(0);
   expect(band.cellGrid).toEqual([3, 1, 2]);
   expect(band.cellRanges).toBeInstanceOf(Uint8Array);
-  expect([...band.cellRanges]).toEqual([0, 3, 0, 103, 0, 53, 4, 4, 4, 104, 4, 54]);
+  expect([...band.cellRanges]).toEqual([0, 4, 0, 104, 0, 54, 4, 4, 4, 104, 4, 54]);
   expect([...band.brickRanges]).toEqual([0, 104, 0, 54]);
 });
 
@@ -231,4 +233,27 @@ test('volume sampling applies the rescale to raw stored voxels', () => {
   expect(volume.sampleVoxel(1, 0, 0)).toBe(0);
   expect(volume.sampleVoxel(0, 0, 0)).toBe(-1024);
   expect(volume.sampleVoxel(0, 5, 0)).toBeNaN();
+});
+
+test('a band reads the first slice of the next band and waits for it', () => {
+  const geometry: VolumeGeometry = {
+    dims: [2, 2, 8],
+    spacing: [1, 1, 1],
+    origin: [0, 0, 0],
+    direction: identity,
+  };
+  const store = new BrickStore(geometry, 'uint8', 4);
+  for (let k = 0; k < 8; k++) {
+    if (k !== 4) store.writeSlice(k, new Uint8Array(4).fill(k));
+  }
+  expect(store.takeDirtyBand()).toBeUndefined();
+  expect(() => store.readBand(0)).toThrow(/slice 4 is missing/);
+
+  store.writeSlice(4, new Uint8Array(4).fill(40));
+  expect(store.takeDirtyBand()).toBe(1);
+  expect(store.takeDirtyBand()).toBe(0);
+  const band = store.readBand(0);
+  expect(band.slices).toHaveLength(5);
+  expect([...band.cellRanges]).toEqual([0, 40]);
+  expect(store.readBand(1).slices).toHaveLength(4);
 });

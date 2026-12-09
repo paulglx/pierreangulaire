@@ -56,6 +56,14 @@ export function brickBounds(
   };
 }
 
+function cellsTouching(plane: number, cellCount: number): number[] {
+  const cell = Math.floor(plane / CELL_SIZE);
+  const cells: number[] = [];
+  if (cell < cellCount) cells.push(cell);
+  if (plane % CELL_SIZE === 0 && cell > 0) cells.push(cell - 1);
+  return cells;
+}
+
 export function bytesPerVoxel(format: VolumeFormat): number {
   return VOXEL_ARRAYS[format].BYTES_PER_ELEMENT;
 }
@@ -119,10 +127,10 @@ export class BrickStore {
     const current = previous + 1;
     this.bandCount[bz] = current;
     if (previous === 0) this.markBand(bz, BrickState.Loading);
-    if (current === this.bandDepth(bz)) {
-      this.markBand(bz, BrickState.Resident);
-      this.dirtyBands.add(bz);
-    }
+    if (current === this.bandDepth(bz)) this.markBand(bz, BrickState.Resident);
+    if (this.isBandRenderable(bz)) this.dirtyBands.add(bz);
+    const opensBand = k === bz * this.brickSize;
+    if (opensBand && bz > 0 && this.isBandRenderable(bz - 1)) this.dirtyBands.add(bz - 1);
   }
 
   takeDirtyBand(): number | undefined {
@@ -135,10 +143,11 @@ export class BrickStore {
     const [dx, dy] = this.geometry.dims;
     const z = bz * this.brickSize;
     const depth = this.bandDepth(bz);
+    const planes = bz === this.bricksPerAxis[2] - 1 ? depth : depth + 1;
     const slices: VoxelArray[] = [];
-    for (let k = z; k < z + depth; k++) {
+    for (let k = z; k < z + planes; k++) {
       const slice = this.slices[k];
-      if (!slice) throw new Error(`Band ${bz} is not resident: slice ${k} is missing.`);
+      if (!slice) throw new Error(`Band ${bz} is not renderable: slice ${k} is missing.`);
       slices.push(slice);
     }
     const cellGrid: [number, number, number] = [
@@ -149,38 +158,35 @@ export class BrickStore {
     const [cx, cy, cz] = cellGrid;
     const lo = new Float64Array(cx * cy * cz).fill(Number.POSITIVE_INFINITY);
     const hi = new Float64Array(cx * cy * cz).fill(Number.NEGATIVE_INFINITY);
-    const fullCells = Math.floor(dx / CELL_SIZE);
-    for (let s = 0; s < depth; s++) {
+    const rowLo = new Float64Array(cx);
+    const rowHi = new Float64Array(cx);
+    for (let s = 0; s < planes; s++) {
       const slice = slices[s]!;
-      const plane = Math.floor(s / CELL_SIZE) * cx * cy;
+      const layers = cellsTouching(s, cz);
       for (let y = 0; y < dy; y++) {
         const row = y * dx;
-        const cellRow = plane + Math.floor(y / CELL_SIZE) * cx;
-        for (let c = 0; c < fullCells; c++) {
-          const cell = cellRow + c;
-          const base = row + c * CELL_SIZE;
-          let l = lo[cell]!;
-          let h = hi[cell]!;
-          const v0 = slice[base]!;
-          const v1 = slice[base + 1]!;
-          const v2 = slice[base + 2]!;
-          const v3 = slice[base + 3]!;
-          if (v0 < l) l = v0;
-          if (v0 > h) h = v0;
-          if (v1 < l) l = v1;
-          if (v1 > h) h = v1;
-          if (v2 < l) l = v2;
-          if (v2 > h) h = v2;
-          if (v3 < l) l = v3;
-          if (v3 > h) h = v3;
-          lo[cell] = l;
-          hi[cell] = h;
+        const lastVoxel = row + dx - 1;
+        for (let c = 0; c < cx; c++) {
+          const first = row + c * CELL_SIZE;
+          const last = Math.min(first + CELL_SIZE, lastVoxel);
+          let l = slice[first]!;
+          let h = l;
+          for (let v = first + 1; v <= last; v++) {
+            const value = slice[v]!;
+            if (value < l) l = value;
+            if (value > h) h = value;
+          }
+          rowLo[c] = l;
+          rowHi[c] = h;
         }
-        for (let x = fullCells * CELL_SIZE; x < dx; x++) {
-          const cell = cellRow + fullCells;
-          const value = slice[row + x]!;
-          if (value < lo[cell]!) lo[cell] = value;
-          if (value > hi[cell]!) hi[cell] = value;
+        for (const layer of layers) {
+          for (const cellY of cellsTouching(y, cy)) {
+            const cellRow = (layer * cy + cellY) * cx;
+            for (let c = 0; c < cx; c++) {
+              if (rowLo[c]! < lo[cellRow + c]!) lo[cellRow + c] = rowLo[c]!;
+              if (rowHi[c]! > hi[cellRow + c]!) hi[cellRow + c] = rowHi[c]!;
+            }
+          }
         }
       }
     }
@@ -220,6 +226,12 @@ export class BrickStore {
     const slice = this.slices[k];
     if (!slice) return Number.NaN;
     return slice[i + j * dx]!;
+  }
+
+  private isBandRenderable(bz: number): boolean {
+    if (this.bandCount[bz] !== this.bandDepth(bz)) return false;
+    const next = (bz + 1) * this.brickSize;
+    return next >= this.geometry.dims[2] || this.slices[next] !== null;
   }
 
   private bandDepth(bz: number): number {

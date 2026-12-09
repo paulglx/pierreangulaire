@@ -123,7 +123,7 @@ test('each frame uploads at most one resident band across all volumes', async ()
   const second = engine.createVolume(deep, 'int16');
   const viewport = engine.createViewport({ id: 'vp', canvas: fakeCanvas(), volume: second });
   for (let k = 7; k >= 0; k--) first.writeSlice(k, new Int16Array(16));
-  for (let k = 0; k < 4; k++) second.writeSlice(k, new Int16Array(16));
+  for (let k = 0; k < 5; k++) second.writeSlice(k, new Int16Array(16));
 
   const uploads: [Volume, number][] = [];
   for (let frame = 0; frame < 4; frame++) {
