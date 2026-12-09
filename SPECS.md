@@ -46,7 +46,7 @@ Three layers, top to bottom:
 
 1. **Application** — the `RenderingEngine`, the viewports, the tools, the SVG overlay, the loaders, and the render loop. The only layer that touches the DOM and input.
 2. **State** — the single source of truth, in plain TypeScript objects: the brick store (image and segmentation voxels), the label table, and each viewport's camera, window/level, blend mode, and slab thickness.
-3. **Renderer** — turns the state into pixels on each viewport canvas, behind an interface. Nothing above it depends on WebGPU.
+3. **Renderer** — turns the state into pixels on each viewport canvas, behind an interface. The only layer that depends on WebGPU.
 
 The renderer interface has three groups:
 
@@ -72,19 +72,19 @@ A segmentation shares the geometry of its image volume. Inputs on another grid a
 
 ### 5.1 Storage
 
-Voxels live in a CPU **brick store**, the authoritative data. The renderer mirrors it.
+Voxels live in a CPU **brick store**. The renderer mirrors it.
 
 - A brick is cubic, 32³ voxels by default, and always a multiple of 4.
 - Each brick is **Absent**, **Loading**, or **Resident**.
 - The image store keeps the slice arrays it is handed.
-- The segmentation store is sparse: a brick is allocated on first paint, so an untouched segmentation costs nothing.
+- The segmentation store allocates a brick on first paint.
 
-The `GPURenderer` stores each image volume whole, in its native format, written band by band. A sample is bit-exact with trilinear interpolation of the stored voxels. When the depth exceeds the device's texture limit it is folded into brick-aligned tiles; a volume that still exceeds the limits is rejected at creation. For the segmentation, only painted bricks are stored.
+The `GPURenderer` stores each image volume whole, in its native format, written band by band. A sample is exactly the trilinear interpolation of the stored voxels. When the depth exceeds the device's texture limit, the volume is split into brick-aligned tiles; a volume that still exceeds the limits is rejected at creation. For the segmentation, only painted bricks are stored.
 
 **Value ranges.** The store computes a min/max range for every image brick, every 4³ **cell**, and every 8³ **coarse cell**, once, when a band is handed to the renderer. They drive empty-space skipping (§7.4).
 
 - A range covers everything a trilinear sample inside the block can read: its own voxels and the voxel plane past its far faces.
-- A band is therefore handed to the renderer once the first slice of the next band has landed. The last band waits for nothing.
+- A band is therefore handed to the renderer once the first slice of the next band has arrived.
 - When the brick size is not a multiple of 8, the coarse cell is the cell.
 
 ### 5.2 Lifecycle
@@ -93,7 +93,7 @@ A volume is created from its geometry, its voxel format (Int16, Uint16, Uint8, o
 
 Voxels are stored raw; the rescale is applied on sampling and rendering.
 
-Slices are then written one by one, in any order. Each is a complete plane along the acquisition axis, at native resolution, in raw values. The store takes ownership of the array: a typed array of the volume's format is kept as-is and the loader must not modify it afterwards; anything else is converted once. A slice of the wrong length or index is rejected.
+Slices are then written one by one, in any order. Each is a complete plane along the acquisition axis, at native resolution, in raw values. The store takes ownership of the array: a typed array of the volume's format is kept as-is, anything else is converted once. A slice of the wrong length or index is rejected.
 
 A brick becomes Resident once all its slices have arrived. Regions whose slices are missing render as empty and sample as NaN.
 
@@ -112,11 +112,9 @@ At most one newly resident band is uploaded per frame, across all volumes, in co
 
 ## 6. Segmentation
 
-Every image volume owns exactly one segmentation, reached through the volume.
-
 ### 6.1 Representation
 
-Each voxel stores a set of up to K segment indices (K = 4 by default). An index is a `u16`: 1–65535, 0 = empty. Segmentations are point-sampled.
+Each voxel stores a set of up to K segment indices (K = 4 by default). An index is a `u16`: 1–65535, 0 = empty. Segmentations are sampled at the nearest voxel.
 
 ### 6.2 Label table
 
@@ -126,31 +124,29 @@ The segmentation exposes its volume, an editor, label style reads and writes, an
 
 ### 6.3 Rendering
 
-**Projection.** Each ray collects the distinct visible segments it meets in the slab, and each contributes once to the pixel. A segment's opacity is therefore independent of slab thickness. A ray keeps the first 8 segments it meets; hidden segments are not counted.
+**Projection.** Each ray collects the distinct visible segments it meets in the slab, and each contributes once to the pixel. A segment's opacity is therefore independent of slab thickness. A ray keeps the first 8 visible segments it meets.
 
 **Outline style (every blend mode but Composite).** A segment is a border (α ≈ 0.9) around a fill at its label opacity. The border is 1.25 voxels wide and at least one screen pixel. Segments composite front to back with the "over" operator, in the order the ray met them: `C += (1 − A) · color · α`, `A += (1 − A) · α`. The result is blended over the grayscale by `A`.
 
 **Surface style (Composite).** A segment is a lit surface (α ≈ 0.85) ringed by a contour (α ≈ 0.9) in its unlit color. Its fill opacity is ignored.
 
 - A ray keeps the 4 nearest segments.
-- The surface normal comes from a plane fitted to the depths at which neighbouring rays first meet the segment, so the surface shows no voxel terracing. A degenerate neighbourhood falls back to a viewer-facing surface.
+- The surface normal comes from a plane fitted to the depths at which neighbouring rays first meet the segment, so the surface looks smooth. When no plane can be fitted, the surface faces the viewer.
 - The light is fixed, slightly up and left of the viewer: ambient, diffuse, and a soft specular highlight. Surfaces dim with depth.
 - Segments composite nearest first.
-- Tissue in front of a segment never hides it.
+- Segments show through the tissue in front of them.
 
 **Antialiasing.** A per-viewport toggle, on by default.
 
 - Off: silhouettes and borders follow the voxel grid.
 - On: each segment's coverage is its projected footprint smoothed by a 2D kernel wider than a voxel, anchored to the voxel grid. The silhouette is the coverage 0.5 contour and the border's inner edge is a higher contour. Both edges stay about one pixel wide at any zoom. Features smaller than a voxel are slightly rounded.
 
-Antialiasing changes appearance only, never the stored voxels.
-
 ### 6.4 Editing
 
 - **Paint segment `s`** over a brush region (sphere or circle): add `s` to each voxel's set.
 - **Paint a voxel mask**: a label mask of any size, placed at an integer voxel origin and clipped to the volume, paints `s` over its nonzero voxels.
-- **Erase segment `s`**: remove `s` from each voxel's set. The other segments keep rendering.
-- **Set full**: painting a (K+1)th segment at a voxel evicts the lowest index.
+- **Erase segment `s`**: remove `s` from each voxel's set.
+- **Full set**: painting a (K+1)th segment at a voxel evicts the lowest index.
 - **Undo/redo**: per stroke, restored brick by brick.
 
 The editor carries an active segment and groups writes into undoable strokes.
@@ -163,9 +159,9 @@ Each edit records, per brick, the box of voxels that changed. The renderer re-up
 
 Three rules govern every renderer:
 
-- **A settled frame is exact.** Once input has stopped, the frame is what marching every sample of the native voxels would produce. No acceleration may change it.
+- **A settled frame is exact.** Once input has stopped, the frame is what marching every sample of the stored voxels would produce.
 - **Interaction frames may approximate.** While the view is changing, a frame may trade accuracy for speed, provided it converges to the settled frame as soon as input stops.
-- **Derived data is never authoritative.** Value ranges, coarser copies of a volume, and cached layers are rebuilt from the brick store and the view state. Nothing samples or measures them in place of the stored voxels.
+- **Stored voxels are the source of truth.** Value ranges, coarser copies of a volume, and cached layers are rebuilt from the brick store and the view state. Sampling and measurements read the stored voxels.
 
 ### 7.1 Pipeline
 
@@ -175,7 +171,7 @@ Three rules govern every renderer:
 
 Passes 2 and 3 run only when the segmentation is visible and something has been painted.
 
-A ray takes one sample per voxel step along its direction. The count is uncapped.
+A ray takes one sample per voxel step along its direction.
 
 | orientation  | slab thickness | blend                 | result                        |
 | ------------ | -------------- | --------------------- | ----------------------------- |
@@ -198,8 +194,6 @@ Window width and center, applied as a linear ramp into grayscale.
 
 ### 7.4 Acceleration
 
-None of these changes a pixel.
-
 - **Ray clipping.** Image rays are clipped to the volume. Label rays are clipped to the bounding box of the painted voxels.
 - **Empty-space skipping.** A brick or cell is skipped when its value range cannot change the pixel:
   - MIP: its max is at or below the running maximum, which starts at the window low.
@@ -211,20 +205,20 @@ None of these changes a pixel.
 
 - **Label skipping.** Bricks with no labeled voxel are skipped. A label ray stops once its segment set is full.
 - **Leaping.** A skipped brick or cell is crossed in one step.
-- **Early termination.** An image ray stops once the pixel can no longer change: in Composite when opacity saturates, in MIP when the running maximum maps to white, in MinIP when the running minimum maps to black. Label rays are unaffected, so an opaque structure never clips a segment behind it.
-- **Shader specialisation.** Blend mode, debug view, and depth folding are compile-time constants. Each combination in use is its own pipeline, created on first use and cached.
+- **Early termination.** An image ray stops once the pixel can no longer change: in Composite when opacity saturates, in MIP when the running maximum maps to white, in MinIP when the running minimum maps to black. Label rays always run to the end.
+- **Shader variants.** Blend mode, debug view, and depth tiling are compile-time constants. Each combination is its own pipeline, created on first use and cached.
 
 ### 7.5 Diagnostics
 
 - **Empty blocks** debug view: a pink wireframe around the bricks with no in-window content. It disables leaping and early termination.
-- **Fetch heatmap** debug view: each pixel shows how many voxel fetches its ray performed, on a log scale from blue (1) to red (256 or more), black for none. Acceleration stays on.
+- **Fetch heatmap** debug view: each pixel shows how many voxel fetches its ray performed, on a log scale from blue (1) to red (256 or more), black for none.
 - **GPU render time**: published on the viewport after each timed frame, where the adapter supports timestamp queries.
 
 ### 7.6 Render loop
 
 Viewports carry dirty flags, set by slice arrivals and state changes. Each frame the engine renders the dirty viewports.
 
-A resized viewport is redrawn synchronously, so a cleared canvas is never presented.
+A resized viewport is redrawn synchronously.
 
 ---
 
@@ -301,7 +295,6 @@ Tools are managed through `engine.tools`: `add`, `setActive(tool, bindings)`, `s
 | Wheel   | `{ wheel: true, steps? }`                             | Steps (`step`): the wheel delta times `steps` (default 1; `-1` inverts). |
 | Key     | `{ key, steps }` (`KeyboardEvent.key`)                | `steps` steps (`step`) per keydown, auto-repeat included.                |
 
-- Modifiers match exactly: a binding without modifiers does not fire while a modifier is held.
 - A binding belongs to at most one tool. `setActive` replaces the tool's bindings and takes each from the tool that held it. A tool with no bindings is passive.
 - A tool supports button bindings by implementing `beginDrag`, and wheel and key bindings by implementing `step`. Binding an unsupported trigger throws.
 - The application sets all bindings.
@@ -404,7 +397,7 @@ The published artifact is `dist/` (`index.js` + `index.d.ts`).
 | -------------------------- | -------------------- |
 | Brick size                 | 32³ voxels           |
 | Segmentation overlap depth | 4                    |
-| Slot overflow policy       | Evict lowest index   |
+| Full voxel set             | Evict lowest index   |
 | Segment fill opacity       | 0.2                  |
 | Segment border             | α ≈ 0.9, 1.25 voxels |
 | Segmentation antialiasing  | On                   |
