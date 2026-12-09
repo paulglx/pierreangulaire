@@ -1,48 +1,5 @@
 import type { TexelType } from './atlas';
 
-export type SegMode = 'hidden' | 'outline' | 'surface';
-
-const VOLUME_FETCH = /* wgsl */ `
-fn slotCoord(slotEntry: i32) -> vec3<i32> {
-  let packed = slotEntry - 1;
-  return vec3<i32>(packed & 1023, (packed >> 10u) & 1023, packed >> 20u);
-}
-
-fn tileTexel(c: vec3<i32>, tileDepth: i32, tileWidth: i32) -> vec3<i32> {
-  let tile = c.z / tileDepth;
-  return vec3<i32>(c.x + tile * tileWidth, c.y, c.z - tile * tileDepth);
-}
-
-fn loadVoxel(c: vec3<i32>) -> f32 {
-  return f32(textureLoad(volume, c, 0).x);
-}
-
-fn sampleTrilinear(q: vec3<f32>) -> f32 {
-  let maxIndex = vec3<i32>(U.dims) - vec3<i32>(1);
-  let base = clamp(vec3<i32>(floor(q)), vec3<i32>(0), max(maxIndex - vec3<i32>(1), vec3<i32>(0)));
-  let next = min(base + vec3<i32>(1), maxIndex);
-  let f = clamp(q - vec3<f32>(base), vec3<f32>(0.0), vec3<f32>(1.0));
-  let step = next - base;
-  let lo = tileTexel(base, i32(U.tileDepth), i32(U.dims.x));
-  let hi = tileTexel(vec3<i32>(base.xy, next.z), i32(U.tileDepth), i32(U.dims.x));
-  let c000 = loadVoxel(lo);
-  let c100 = loadVoxel(lo + vec3<i32>(step.x, 0, 0));
-  let c010 = loadVoxel(lo + vec3<i32>(0, step.y, 0));
-  let c110 = loadVoxel(lo + vec3<i32>(step.x, step.y, 0));
-  let c001 = loadVoxel(hi);
-  let c101 = loadVoxel(hi + vec3<i32>(step.x, 0, 0));
-  let c011 = loadVoxel(hi + vec3<i32>(0, step.y, 0));
-  let c111 = loadVoxel(hi + vec3<i32>(step.x, step.y, 0));
-  let x00 = mix(c000, c100, f.x);
-  let x10 = mix(c010, c110, f.x);
-  let x01 = mix(c001, c101, f.x);
-  let x11 = mix(c011, c111, f.x);
-  let y0 = mix(x00, x10, f.y);
-  let y1 = mix(x01, x11, f.y);
-  return mix(y0, y1, f.z) * U.rescaleSlope + U.rescaleIntercept;
-}
-`;
-
 const SHARED = /* wgsl */ `
 struct Uniforms {
   right: vec3<f32>,
@@ -70,6 +27,7 @@ struct Uniforms {
   cellsPerAxis: vec3<f32>,
   cellSize: f32,
   tileDepth: f32,
+  tiles: f32,
 };
 
 @group(0) @binding(0) var<uniform> U: Uniforms;
@@ -115,37 +73,104 @@ fn viewPlanePoint(uv: vec2<f32>) -> vec3<f32> {
 }
 `;
 
-export function raycastShader(texelType: TexelType, segMode: SegMode): string {
-  const segEnabled = segMode !== 'hidden';
-  const surface = segMode === 'surface';
-  return /* wgsl */ `
-${SHARED}
-override BLEND_MODE: u32;
-override DEBUG_VIEW: u32;
-const SEG_ENABLED = ${segEnabled};
-const SEG_CAP = ${surface ? 4 : 8}u;
-@group(0) @binding(1) var volume: texture_3d<${texelType}>;
-@group(0) @binding(2) var segmentation: texture_3d<u32>;
-@group(0) @binding(3) var<storage, read> labels: array<vec4<f32>>;
-@group(0) @binding(4) var brickRange: texture_3d<f32>;
-@group(0) @binding(5) var segPageTable: texture_3d<i32>;
-@group(0) @binding(6) var cellRange: texture_3d<${texelType}>;
-${VOLUME_FETCH}
-fn segVoxel(q: vec3<f32>) -> vec3<i32> {
-  let maxIndex = vec3<i32>(U.dims) - vec3<i32>(1);
-  return clamp(vec3<i32>(round(q)), vec3<i32>(0), maxIndex);
+const RAY = /* wgsl */ `
+const LEAP_MARGIN = 0.02;
+
+struct Ray {
+  start: vec3<f32>,
+  step: vec3<f32>,
+  inverse: vec3<f32>,
+  exitFace: vec3<f32>,
+  inset: vec3<f32>,
+  still: vec3<f32>,
+  first: i32,
+  last: i32,
+};
+
+fn clipAxis(startC: f32, dirC: f32, hiC: f32, t: vec2<f32>) -> vec2<f32> {
+  if (abs(dirC) < 1e-6) {
+    if (startC < 0.0 || startC > hiC) {
+      return vec2<f32>(1.0, 0.0);
+    }
+    return t;
+  }
+  let a = (0.0 - startC) / dirC;
+  let b = (hiC - startC) / dirC;
+  return vec2<f32>(max(t.x, min(a, b)), min(t.y, max(a, b)));
 }
 
-fn slotsAt(q: vec3<f32>) -> vec4<u32> {
-  let c = segVoxel(q);
-  let brickSize = i32(U.brickSize);
-  let bc = c / brickSize;
-  let slotEntry = textureLoad(segPageTable, bc, 0).x;
-  if (slotEntry == 0) {
-    return vec4<u32>(0u);
+fn castRay(uv: vec2<f32>) -> Ray {
+  let plane = viewPlanePoint(uv);
+  let lastIndex = max(U.sampleCount, 1.0) - 1.0;
+  var ray: Ray;
+  ray.start = worldToIndex(plane);
+  ray.step = vec3<f32>(0.0);
+  if (lastIndex > 0.0) {
+    ray.start = worldToIndex(plane - U.normal * (U.slabThickness * 0.5));
+    ray.step = worldDirToIndex(U.normal) * (U.slabThickness / lastIndex);
   }
-  let coord = slotCoord(slotEntry) * brickSize + c - bc * brickSize;
-  return textureLoad(segmentation, coord, 0);
+  let moving = abs(ray.step) > vec3<f32>(1e-12);
+  let forward = ray.step > vec3<f32>(0.0);
+  ray.inverse = select(vec3<f32>(0.0), vec3<f32>(1.0) / select(vec3<f32>(1.0), ray.step, moving), moving);
+  ray.still = select(vec3<f32>(1.0e30), vec3<f32>(0.0), moving);
+  ray.exitFace = select(vec3<f32>(0.0), vec3<f32>(1.0), forward);
+  ray.inset = select(vec3<f32>(LEAP_MARGIN), vec3<f32>(-LEAP_MARGIN), forward);
+
+  var t = vec2<f32>(0.0, lastIndex);
+  t = clipAxis(ray.start.x, ray.step.x, U.dims.x - 1.0, t);
+  t = clipAxis(ray.start.y, ray.step.y, U.dims.y - 1.0, t);
+  t = clipAxis(ray.start.z, ray.step.z, U.dims.z - 1.0, t);
+  ray.first = 0;
+  ray.last = -1;
+  if (t.x <= t.y) {
+    ray.first = i32(ceil(t.x - 1e-4));
+    ray.last = i32(floor(t.y + 1e-4));
+  }
+  return ray;
+}
+
+fn lastSampleInside(lo: vec3<f32>, size: f32, ray: Ray) -> i32 {
+  let t = (lo + ray.exitFace * size + ray.inset - ray.start) * ray.inverse + ray.still;
+  return i32(clamp(floor(min(min(t.x, t.y), t.z)), -2.0e9, 2.0e9));
+}
+`;
+
+export function imageShader(texelType: TexelType): string {
+  return /* wgsl */ `
+${SHARED}
+${RAY}
+override BLEND_MODE: u32;
+override DEBUG_VIEW: u32;
+const MIP = 0u;
+const MINIP = 1u;
+const AVERAGE = 2u;
+const COMPOSITE = 3u;
+@group(0) @binding(1) var volume: texture_2d_array<${texelType}>;
+@group(0) @binding(2) var volumeSampler: sampler;
+@group(0) @binding(3) var brickRange: texture_3d<f32>;
+@group(0) @binding(4) var cellRange: texture_3d<${texelType}>;
+
+fn tileOf(z: i32, tileDepth: f32) -> f32 {
+  return floor((f32(z) + 0.5) / tileDepth);
+}
+
+fn gatherPlane(base: vec2<i32>, z: i32) -> vec4<f32> {
+  let tile = tileOf(z, U.tileDepth);
+  let corner = vec2<f32>(base) + vec2<f32>(1.0 + tile * U.dims.x, 1.0);
+  let uv = corner / vec2<f32>(U.dims.x * U.tiles, U.dims.y);
+  return vec4<f32>(textureGather(0, volume, volumeSampler, uv, z - i32(tile * U.tileDepth)));
+}
+
+fn sampleTrilinear(q: vec3<f32>) -> f32 {
+  let maxIndex = vec3<i32>(U.dims) - vec3<i32>(1);
+  let base = clamp(vec3<i32>(floor(q)), vec3<i32>(0), max(maxIndex - vec3<i32>(1), vec3<i32>(0)));
+  let f = clamp(q - vec3<f32>(base), vec3<f32>(0.0), vec3<f32>(1.0));
+  let front = gatherPlane(base.xy, base.z);
+  let back = gatherPlane(base.xy, min(base.z + 1, maxIndex.z));
+  let frontRows = mix(front.wx, front.zy, f.x);
+  let backRows = mix(back.wx, back.zy, f.x);
+  let planes = mix(vec2<f32>(frontRows.x, backRows.x), vec2<f32>(frontRows.y, backRows.y), f.y);
+  return mix(planes.x, planes.y, f.z) * U.rescaleSlope + U.rescaleIntercept;
 }
 
 fn brickCoord(q: vec3<f32>) -> vec3<i32> {
@@ -159,48 +184,29 @@ fn cellCoord(q: vec3<f32>) -> vec3<i32> {
 }
 
 fn cellRangeAt(cc: vec3<i32>) -> vec2<f32> {
-  let texel = tileTexel(cc, i32(U.tileDepth) / i32(U.cellSize), i32(U.cellsPerAxis.x));
+  let tileCells = U.tileDepth / U.cellSize;
+  let tile = i32(tileOf(cc.z, tileCells));
+  let texel = vec3<i32>(cc.x + tile * i32(U.cellsPerAxis.x), cc.y, cc.z - tile * i32(tileCells));
   let raw = vec2<f32>(textureLoad(cellRange, texel, 0).xy) * U.rescaleSlope + U.rescaleIntercept;
   return vec2<f32>(min(raw.x, raw.y), max(raw.x, raw.y));
 }
 
 fn gateClosed(rangeMin: f32, rangeMax: f32, maxValue: f32, minValue: f32, windowLow: f32) -> bool {
-  if (BLEND_MODE == 0u) {
+  if (BLEND_MODE == MIP) {
     return rangeMax <= maxValue;
   }
-  if (BLEND_MODE == 1u) {
+  if (BLEND_MODE == MINIP) {
     return rangeMin >= minValue;
   }
-  if (BLEND_MODE == 3u) {
+  if (BLEND_MODE == COMPOSITE) {
     return rangeMax <= windowLow;
   }
   return false;
 }
 
-fn leapExitIndex(lo: vec3<f32>, hi: vec3<f32>, qStart: vec3<f32>, qStep: vec3<f32>) -> u32 {
-  let moving = abs(qStep) > vec3<f32>(1e-6);
-  let exitFace = select(lo, hi, qStep > vec3<f32>(0.0));
-  let safeStep = select(vec3<f32>(1.0), qStep, moving);
-  let tAxis = select(vec3<f32>(1.0e30), (exitFace - qStart) / safeStep, moving);
-  let tExit = min(min(tAxis.x, tAxis.y), tAxis.z);
-  return u32(max(ceil(tExit) - 1.0, 0.0));
-}
-
 fn applyWindow(value: f32) -> f32 {
   let low = U.windowCenter - U.windowWidth * 0.5;
   return clamp((value - low) / U.windowWidth, 0.0, 1.0);
-}
-
-fn clipAxis(startC: f32, dirC: f32, hiC: f32, t: vec2<f32>) -> vec2<f32> {
-  if (abs(dirC) < 1e-6) {
-    if (startC < 0.0 || startC > hiC) {
-      return vec2<f32>(1.0, 0.0);
-    }
-    return t;
-  }
-  let a = (0.0 - startC) / dirC;
-  let b = (hiC - startC) / dirC;
-  return vec2<f32>(max(t.x, min(a, b)), min(t.y, max(a, b)));
 }
 
 fn heatColor(heat: f32) -> vec3<f32> {
@@ -218,48 +224,12 @@ fn heatColor(heat: f32) -> vec3<f32> {
   return mix(yellow, red, (t - 2.0 / 3.0) * 3.0);
 }
 
-struct FragOut {
-  @location(0) color: vec4<f32>,
-${segEnabled ? '  @location(1) segments: vec4<u32>,' : ''}
-${surface ? '  @location(2) depths: vec4<u32>,' : ''}
-};
-
-const DEPTH_ZERO = 32768.0;
-
-fn packSegments(seen: array<u32, 8>) -> vec4<u32> {
-  return vec4<u32>(
-    seen[0] | (seen[1] << 16u),
-    seen[2] | (seen[3] << 16u),
-    seen[4] | (seen[5] << 16u),
-    seen[6] | (seen[7] << 16u),
-  );
-}
-
 @fragment
-fn fs(in: VertexOut) -> FragOut {
-  var out: FragOut;
-  out.color = vec4<f32>(0.0, 0.0, 0.0, 1.0);
-
-  let plane = viewPlanePoint(in.uv);
-  let count = max(u32(U.sampleCount), 1u);
-  let lastIndex = f32(count - 1u);
-  var qStart = worldToIndex(plane);
-  var qStep = vec3<f32>(0.0);
-  if (count > 1u) {
-    qStart = worldToIndex(plane - U.normal * (U.slabThickness * 0.5));
-    qStep = worldDirToIndex(U.normal) * (U.slabThickness / lastIndex);
+fn fs(in: VertexOut) -> @location(0) vec4<f32> {
+  let ray = castRay(in.uv);
+  if (ray.first > ray.last) {
+    return vec4<f32>(0.0, 0.0, 0.0, 1.0);
   }
-
-  var t = vec2<f32>(0.0, lastIndex);
-  t = clipAxis(qStart.x, qStep.x, U.dims.x - 1.0, t);
-  t = clipAxis(qStart.y, qStep.y, U.dims.y - 1.0, t);
-  t = clipAxis(qStart.z, qStep.z, U.dims.z - 1.0, t);
-  if (t.x > t.y) {
-    return out;
-  }
-  let iLo = u32(ceil(t.x - 1e-4));
-  let iHi = u32(floor(t.y + 1e-4));
-
   let windowLow = U.windowCenter - U.windowWidth * 0.5;
   let windowHigh = windowLow + U.windowWidth;
   var maxValue = windowLow;
@@ -270,76 +240,54 @@ fn fs(in: VertexOut) -> FragOut {
   var compositeAlpha = 0.0;
   var imageDone = false;
   var fetched = 0u;
-  var seen: array<u32, 8>;
-  var seenCount = 0u;
-${
-  surface
-    ? `  var firstHit = vec4<u32>(0u);
-  let centre = U.origin + indexDirToWorld((U.dims - vec3<f32>(1.0)) * 0.5);
-  let centreDepth = dot(centre - U.focalPoint, U.normal) + U.slabThickness * 0.5;
-  let centreIndex = floor(centreDepth * lastIndex / max(U.slabThickness, 1e-6));
-  let depthBias = DEPTH_ZERO - centreIndex;`
-    : ''
-}
-  var lastBrick = vec3<i32>(-2);
+  var brickEnd = ray.first - 1;
+  var brickOrigin = vec3<f32>(0.0);
   var brickResident = false;
   var brickMin = 0.0;
   var brickMax = 0.0;
-  var lastSegBrick = vec3<i32>(-2);
-  var segOccupied = false;
-  var lastCell = vec3<i32>(-2);
+  var cellEnd = ray.first - 1;
   var cell = vec2<f32>(0.0);
   var debugAlpha = 0.0;
   let walkEverything = DEBUG_VIEW == 1u;
+  let gateCells = BLEND_MODE == COMPOSITE;
 
-  for (var i = iLo; i <= iHi; i = i + 1u) {
-    if (imageDone && !walkEverything && (!SEG_ENABLED || seenCount >= SEG_CAP)) {
+  var i = ray.first;
+  loop {
+    if (i > ray.last || (imageDone && !walkEverything)) {
       break;
     }
-    let q = qStart + qStep * f32(i);
+    let q = ray.start + ray.step * f32(i);
 
-    let bc = brickCoord(q);
-    if (any(bc != lastBrick)) {
+    if (i > brickEnd) {
+      let bc = brickCoord(q);
       let r = textureLoad(brickRange, bc, 0);
       brickMin = r.x;
       brickMax = r.y;
       brickResident = r.w > 0.5;
-      lastBrick = bc;
+      brickOrigin = vec3<f32>(bc) * U.brickSize;
+      brickEnd = min(max(lastSampleInside(brickOrigin, U.brickSize, ray), i), ray.last);
     }
-
-    var imageSkip = !brickResident || imageDone
+    var skip = imageDone || !brickResident
       || gateClosed(brickMin, brickMax, maxValue, minValue, windowLow);
-    var leapLo = vec3<f32>(bc) * U.brickSize;
-    var leapHi = leapLo + vec3<f32>(U.brickSize);
-    if (!imageSkip) {
-      let cc = cellCoord(q);
-      if (any(cc != lastCell)) {
+    var blockEnd = brickEnd;
+    if (gateCells && !skip) {
+      if (i > cellEnd) {
+        let cc = cellCoord(q);
         cell = cellRangeAt(cc);
-        lastCell = cc;
+        let cellOrigin = vec3<f32>(cc) * U.cellSize;
+        cellEnd = min(max(lastSampleInside(cellOrigin, U.cellSize, ray), i), brickEnd);
       }
-      imageSkip = gateClosed(cell.x, cell.y, maxValue, minValue, windowLow);
-      leapLo = vec3<f32>(cc) * U.cellSize;
-      leapHi = leapLo + vec3<f32>(U.cellSize);
+      skip = gateClosed(cell.x, cell.y, maxValue, minValue, windowLow);
+      blockEnd = cellEnd;
     }
-    if (SEG_ENABLED) {
-      let sb = segVoxel(q) / i32(U.brickSize);
-      if (any(sb != lastSegBrick)) {
-        segOccupied = textureLoad(brickRange, sb, 0).z > 0.5;
-        lastSegBrick = sb;
-      }
-      let segLo = vec3<f32>(sb) * U.brickSize - vec3<f32>(0.5);
-      leapLo = max(leapLo, segLo);
-      leapHi = min(leapHi, segLo + vec3<f32>(U.brickSize));
-    }
-    let segNeeded = SEG_ENABLED && segOccupied && seenCount < SEG_CAP;
 
-    if (count > 1u && imageSkip && !segNeeded && !walkEverything) {
-      i = max(leapExitIndex(leapLo, leapHi, qStart, qStep), i + 1u) - 1u;
+    if (skip && !walkEverything) {
+      i = blockEnd + 1;
       continue;
     }
 
     if (walkEverything && applyWindow(brickMax) <= 0.0) {
-      let local = q - vec3<f32>(bc) * U.brickSize;
+      let local = q - brickOrigin;
       let toFace = min(local, vec3<f32>(U.brickSize) - local);
       let band = clamp(U.pixelVoxels, 0.5, U.brickSize * 0.25);
       var nearFaces = 0;
@@ -351,55 +299,36 @@ ${
       }
     }
 
-    if (segNeeded) {
-      let slots = slotsAt(q);
-      for (var s = 0u; s < 4u; s = s + 1u) {
-        let segment = slots[s];
-        if (segment == 0u || labels[segment].a == 0.0) {
-          continue;
-        }
-        var known = false;
-        for (var p = 0u; p < seenCount; p = p + 1u) {
-          if (seen[p] == segment) {
-            known = true;
-          }
-        }
-        if (!known && seenCount < SEG_CAP) {
-          seen[seenCount] = segment;
-${surface ? '          firstHit[seenCount] = u32(clamp(f32(i) + depthBias, 0.0, 65535.0));' : ''}
-          seenCount = seenCount + 1u;
-        }
-      }
-    }
-
-    if (imageSkip) {
+    i = i + 1;
+    if (skip) {
       continue;
     }
 
     let value = sampleTrilinear(q);
     fetched = fetched + 1u;
-    maxValue = max(maxValue, value);
-    minValue = min(minValue, value);
-    sum = sum + value;
-    visited = visited + 1.0;
-    let gray = applyWindow(value);
-    compositeColor = compositeColor + (1.0 - compositeAlpha) * gray * gray;
-    compositeAlpha = compositeAlpha + (1.0 - compositeAlpha) * gray;
-    if (BLEND_MODE == 0u) {
+    if (BLEND_MODE == MIP) {
+      maxValue = max(maxValue, value);
       imageDone = applyWindow(maxValue) >= 1.0;
-    } else if (BLEND_MODE == 1u) {
+    } else if (BLEND_MODE == MINIP) {
+      minValue = min(minValue, value);
       imageDone = applyWindow(minValue) <= 0.0;
-    } else if (BLEND_MODE == 3u) {
+    } else if (BLEND_MODE == AVERAGE) {
+      sum = sum + value;
+      visited = visited + 1.0;
+    } else {
+      let gray = applyWindow(value);
+      compositeColor = compositeColor + (1.0 - compositeAlpha) * gray * gray;
+      compositeAlpha = compositeAlpha + (1.0 - compositeAlpha) * gray;
       imageDone = compositeAlpha > 0.995;
     }
   }
 
   var gray = 0.0;
-  if (BLEND_MODE == 0u) {
+  if (BLEND_MODE == MIP) {
     gray = applyWindow(maxValue);
-  } else if (BLEND_MODE == 1u) {
+  } else if (BLEND_MODE == MINIP) {
     gray = applyWindow(minValue);
-  } else if (BLEND_MODE == 2u) {
+  } else if (BLEND_MODE == AVERAGE) {
     gray = applyWindow(sum / max(visited, 1.0));
   } else {
     gray = compositeColor;
@@ -411,8 +340,113 @@ ${surface ? '          firstHit[seenCount] = u32(clamp(f32(i) + depthBias, 0.0, 
   if (DEBUG_VIEW == 2u) {
     rgb = select(heatColor(log2(1.0 + f32(fetched)) / 8.0), vec3<f32>(0.0), fetched == 0u);
   }
-  out.color = vec4<f32>(rgb, 1.0);
-${segEnabled ? '  out.segments = packSegments(seen);' : ''}
+  return vec4<f32>(rgb, 1.0);
+}
+`;
+}
+
+export function labelShader(surface: boolean): string {
+  return /* wgsl */ `
+${SHARED}
+${RAY}
+const SEG_CAP = ${surface ? 4 : 8}u;
+const DEPTH_ZERO = 32768.0;
+@group(0) @binding(1) var segmentation: texture_3d<u32>;
+@group(0) @binding(2) var<storage, read> labels: array<vec4<f32>>;
+@group(0) @binding(3) var brickRange: texture_3d<f32>;
+@group(0) @binding(4) var segPageTable: texture_3d<i32>;
+
+fn slotCoord(slotEntry: i32) -> vec3<i32> {
+  let packed = slotEntry - 1;
+  return vec3<i32>(packed & 1023, (packed >> 10u) & 1023, packed >> 20u);
+}
+
+fn segVoxel(q: vec3<f32>) -> vec3<i32> {
+  let maxIndex = vec3<i32>(U.dims) - vec3<i32>(1);
+  return clamp(vec3<i32>(round(q)), vec3<i32>(0), maxIndex);
+}
+
+fn brickOfVoxel(voxel: vec3<i32>) -> vec3<i32> {
+  return vec3<i32>(floor((vec3<f32>(voxel) + vec3<f32>(0.5)) / U.brickSize));
+}
+
+fn packSegments(seen: array<u32, 8>) -> vec4<u32> {
+  return vec4<u32>(
+    seen[0] | (seen[1] << 16u),
+    seen[2] | (seen[3] << 16u),
+    seen[4] | (seen[5] << 16u),
+    seen[6] | (seen[7] << 16u),
+  );
+}
+
+struct FragOut {
+  @location(0) segments: vec4<u32>,
+${surface ? '  @location(1) depths: vec4<u32>,' : ''}
+};
+
+@fragment
+fn fs(in: VertexOut) -> FragOut {
+  let ray = castRay(in.uv);
+  var seen: array<u32, 8>;
+  var seenCount = 0u;
+${
+  surface
+    ? `  var firstHit = vec4<u32>(0u);
+  let lastIndex = max(U.sampleCount, 1.0) - 1.0;
+  let centre = U.origin + indexDirToWorld((U.dims - vec3<f32>(1.0)) * 0.5);
+  let centreDepth = dot(centre - U.focalPoint, U.normal) + U.slabThickness * 0.5;
+  let centreIndex = floor(centreDepth * lastIndex / max(U.slabThickness, 1e-6));
+  let depthBias = DEPTH_ZERO - centreIndex;`
+    : ''
+}
+  let brickSize = i32(U.brickSize);
+  var brickEnd = ray.first - 1;
+  var occupied = false;
+  var atlasOffset = vec3<i32>(0);
+
+  var i = ray.first;
+  loop {
+    if (i > ray.last || seenCount >= SEG_CAP) {
+      break;
+    }
+    let voxel = segVoxel(ray.start + ray.step * f32(i));
+    if (i > brickEnd) {
+      let brick = brickOfVoxel(voxel);
+      let brickOrigin = vec3<f32>(brick) * U.brickSize - vec3<f32>(0.5);
+      brickEnd = min(max(lastSampleInside(brickOrigin, U.brickSize, ray), i), ray.last);
+      occupied = textureLoad(brickRange, brick, 0).z > 0.5;
+      if (occupied) {
+        atlasOffset = (slotCoord(textureLoad(segPageTable, brick, 0).x) - brick) * brickSize;
+      }
+    }
+    if (!occupied) {
+      i = brickEnd + 1;
+      continue;
+    }
+
+    let slots = textureLoad(segmentation, atlasOffset + voxel, 0);
+    for (var s = 0u; s < 4u; s = s + 1u) {
+      let segment = slots[s];
+      if (segment == 0u || labels[segment].a == 0.0) {
+        continue;
+      }
+      var known = false;
+      for (var p = 0u; p < seenCount; p = p + 1u) {
+        if (seen[p] == segment) {
+          known = true;
+        }
+      }
+      if (!known && seenCount < SEG_CAP) {
+        seen[seenCount] = segment;
+${surface ? '        firstHit[seenCount] = u32(clamp(f32(i) + depthBias, 0.0, 65535.0));' : ''}
+        seenCount = seenCount + 1u;
+      }
+    }
+    i = i + 1;
+  }
+
+  var out: FragOut;
+  out.segments = packSegments(seen);
 ${surface ? '  out.depths = firstHit;' : ''}
   return out;
 }
