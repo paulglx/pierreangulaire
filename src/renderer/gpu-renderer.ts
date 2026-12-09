@@ -36,6 +36,8 @@ interface VolumeResource {
   poolView: GPUTextureView;
   cellTexture: GPUTexture;
   cellView: GPUTextureView;
+  coarseTexture: GPUTexture;
+  coarseView: GPUTextureView;
   rangeTexture: GPUTexture;
   rangeView: GPUTextureView;
   rangeData: Float32Array;
@@ -57,6 +59,7 @@ interface ViewportResource {
   uniformData: Float32Array;
   imageBindGroup: GPUBindGroup | null;
   imageBindGroupVolumeId: string | null;
+  imageBindGroupGateView: GPUTextureView | null;
   labelBindGroup: GPUBindGroup | null;
   labelBindGroupVolumeId: string | null;
   labelBindGroupSegView: GPUTextureView | null;
@@ -245,8 +248,9 @@ export class GPURenderer implements Renderer {
     format: VolumeFormat,
     blendMode: BlendMode,
     debugView: DebugView,
+    tiled: boolean,
   ): GPURenderPipeline {
-    const key = `${poolTexelType(format)}:${blendMode}:${debugView}`;
+    const key = `${poolTexelType(format)}:${blendMode}:${debugView}:${tiled}`;
     const existing = this.pipelines.get(key);
     if (existing) return existing;
     const module = this.moduleFor(format);
@@ -256,7 +260,7 @@ export class GPURenderer implements Renderer {
       fragment: {
         module,
         entryPoint: 'fs',
-        constants: { BLEND_MODE: blendMode, DEBUG_VIEW: debugView },
+        constants: { BLEND_MODE: blendMode, DEBUG_VIEW: debugView, TILED: tiled ? 1 : 0 },
         targets: [{ format: this.format }],
       },
       primitive: { topology: 'triangle-list' },
@@ -274,6 +278,7 @@ export class GPURenderer implements Renderer {
     const tiling = depthTiling(volume.geometry.dims, volume.store.brickSize, maxTextureArrayLayers);
     const { tiles, tileDepth } = tiling;
     const cellWidth = Math.ceil(dx / CELL_SIZE) * tiles;
+    const { coarseCellSize } = volume.store;
     if (dy > maxTextureDimension2D || tiles * dx > maxTextureDimension2D) {
       throw new Error(
         `Volume ${dx}×${dy}×${dz} exceeds the device's texture limit of ${maxTextureDimension2D} even with its depth folded into ${tiles} tiles.`,
@@ -290,16 +295,18 @@ export class GPURenderer implements Renderer {
       format: poolTextureFormat(volume.format),
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
     });
-    const cellTexture = this.device.createTexture({
-      size: {
-        width: cellWidth,
-        height: Math.ceil(dy / CELL_SIZE),
-        depthOrArrayLayers: Math.ceil(depth / CELL_SIZE),
-      },
-      dimension: '3d',
-      format: cellTextureFormat(volume.format),
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
-    });
+    const [cellTexture, coarseTexture] = [CELL_SIZE, coarseCellSize].map((size) =>
+      this.device.createTexture({
+        size: {
+          width: Math.ceil(dx / size) * tiles,
+          height: Math.ceil(dy / size),
+          depthOrArrayLayers: Math.ceil(depth / size),
+        },
+        dimension: '3d',
+        format: cellTextureFormat(volume.format),
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+      }),
+    ) as [GPUTexture, GPUTexture];
     const rangeTexture = this.device.createTexture({
       size: { width: nbx, height: nby, depthOrArrayLayers: nbz },
       dimension: '3d',
@@ -319,6 +326,8 @@ export class GPURenderer implements Renderer {
       poolView: pool.createView({ dimension: '2d-array' }),
       cellTexture,
       cellView: cellTexture.createView(),
+      coarseTexture,
+      coarseView: coarseTexture.createView(),
       rangeTexture,
       rangeView: rangeTexture.createView(),
       rangeData: new Float32Array(brickCount * RANGE_FLOATS),
@@ -347,6 +356,7 @@ export class GPURenderer implements Renderer {
       if (viewport.imageBindGroupVolumeId === id) {
         viewport.imageBindGroup = null;
         viewport.imageBindGroupVolumeId = null;
+        viewport.imageBindGroupGateView = null;
       }
       if (viewport.labelBindGroupVolumeId === id) {
         viewport.labelBindGroup = null;
@@ -366,7 +376,6 @@ export class GPURenderer implements Renderer {
     const [nbx, nby] = volume.store.bricksPerAxis;
     const texelBytes = bytesPerVoxel(volume.format);
     const [dx, dy] = volume.geometry.dims;
-    const cellWidth = Math.ceil(dx / CELL_SIZE);
     const band = volume.store.readBand(bz);
     for (let s = 0; s < band.slices.length; s++) {
       this.device.queue.writeTexture(
@@ -379,20 +388,25 @@ export class GPURenderer implements Renderer {
         { width: dx, height: dy, depthOrArrayLayers: 1 },
       );
     }
-    const [cx, cy, cz] = band.cellGrid;
-    this.device.queue.writeTexture(
-      {
-        texture: resource.cellTexture,
-        origin: tiledOrigin(
-          [0, 0, band.z / CELL_SIZE],
-          resource.tiling.tileDepth / CELL_SIZE,
-          cellWidth,
-        ),
-      },
-      band.cellRanges,
-      { bytesPerRow: cx * texelBytes * 2, rowsPerImage: cy },
-      { width: cx, height: cy, depthOrArrayLayers: cz },
-    );
+    const rangeLevels = [
+      [resource.cellTexture, CELL_SIZE, band.cellGrid, band.cellRanges],
+      [resource.coarseTexture, volume.store.coarseCellSize, band.coarseGrid, band.coarseRanges],
+    ] as const;
+    for (const [texture, size, [cx, cy, cz], ranges] of rangeLevels) {
+      this.device.queue.writeTexture(
+        {
+          texture,
+          origin: tiledOrigin(
+            [0, 0, band.z / size],
+            resource.tiling.tileDepth / size,
+            Math.ceil(dx / size),
+          ),
+        },
+        ranges,
+        { bytesPerRow: cx * texelBytes * 2, rowsPerImage: cy },
+        { width: cx, height: cy, depthOrArrayLayers: cz },
+      );
+    }
     const firstBrick = bz * nbx * nby;
     for (let b = 0; b < nbx * nby; b++) {
       const lo = applyRescale(volume.rescale, band.brickRanges[b * 2]!);
@@ -554,6 +568,7 @@ export class GPURenderer implements Renderer {
       uniformData: new Float32Array(UNIFORM_FLOATS),
       imageBindGroup: null,
       imageBindGroupVolumeId: null,
+      imageBindGroupGateView: null,
       labelBindGroup: null,
       labelBindGroupVolumeId: null,
       labelBindGroupSegView: null,
@@ -638,11 +653,21 @@ export class GPURenderer implements Renderer {
           : undefined,
       });
       imagePass.setPipeline(
-        this.pipelineFor(volumeResource.format, viewport.blendMode, viewport.debugView),
+        this.pipelineFor(
+          volumeResource.format,
+          viewport.blendMode,
+          viewport.debugView,
+          volumeResource.tiling.tiles > 1,
+        ),
       );
       imagePass.setBindGroup(
         0,
-        this.imageBindGroupFor(resource, viewport.volume.id, volumeResource),
+        this.imageBindGroupFor(
+          resource,
+          viewport.volume.id,
+          volumeResource,
+          gatesOnCells(viewport.blendMode) ? volumeResource.cellView : volumeResource.coarseView,
+        ),
       );
       imagePass.draw(3);
       imagePass.end();
@@ -716,8 +741,13 @@ export class GPURenderer implements Renderer {
     resource: ViewportResource,
     volumeId: string,
     volumeResource: VolumeResource,
+    gateView: GPUTextureView,
   ): GPUBindGroup {
-    if (resource.imageBindGroup !== null && resource.imageBindGroupVolumeId === volumeId) {
+    if (
+      resource.imageBindGroup !== null &&
+      resource.imageBindGroupVolumeId === volumeId &&
+      resource.imageBindGroupGateView === gateView
+    ) {
       return resource.imageBindGroup;
     }
     resource.imageBindGroup = this.device.createBindGroup({
@@ -727,10 +757,11 @@ export class GPURenderer implements Renderer {
         { binding: 1, resource: volumeResource.poolView },
         { binding: 2, resource: this.volumeSampler },
         { binding: 3, resource: volumeResource.rangeView },
-        { binding: 4, resource: volumeResource.cellView },
+        { binding: 4, resource: gateView },
       ],
     });
     resource.imageBindGroupVolumeId = volumeId;
+    resource.imageBindGroupGateView = gateView;
     return resource.imageBindGroup;
   }
 
@@ -808,10 +839,15 @@ async function readFrameTiming(viewport: Viewport, timing: FrameTiming): Promise
 function releaseVolumeResource(resource: VolumeResource): void {
   resource.pool.destroy();
   resource.cellTexture.destroy();
+  resource.coarseTexture.destroy();
   resource.rangeTexture.destroy();
   resource.pageTexture.destroy();
   resource.segAtlas?.destroy();
   resource.labelBuffer.destroy();
+}
+
+function gatesOnCells(blendMode: BlendMode): boolean {
+  return blendMode === BlendMode.Composite;
 }
 
 function brickTexel(
@@ -856,7 +892,8 @@ function writeUniforms(arr: Float32Array, viewport: Viewport, resource: VolumeRe
   const sampleCount = Math.max(1, Math.ceil(slabThickness * voxelsPerWorldUnit(geometry, normal)));
   const worldPerPixel = (2 * halfHeight) / canvas.height;
   const pixelVoxels = worldPerPixel * voxelsPerWorldUnit(geometry, right);
-  const cellsPerAxis = dims.map((dim) => Math.ceil(dim / CELL_SIZE));
+  const gateSize = gatesOnCells(viewport.blendMode) ? CELL_SIZE : store.coarseCellSize;
+  const gateCellsPerAxis = dims.map((dim) => Math.ceil(dim / gateSize));
 
   const rows: (readonly [xyz: readonly number[], w: number])[] = [
     [right, halfWidth],
@@ -870,8 +907,8 @@ function writeUniforms(arr: Float32Array, viewport: Viewport, resource: VolumeRe
     [spacing, store.brickSize],
     [dims, rescale.slope],
     [store.bricksPerAxis, rescale.intercept],
-    [cellsPerAxis, CELL_SIZE],
-    [[tiling.tileDepth, tiling.tiles, 0], 0],
+    [gateCellsPerAxis, gateSize],
+    [[tiling.tileDepth, tiling.tiles, 1 / (dims[0] * tiling.tiles)], 1 / dims[1]],
     [paintedLow.map((voxel) => Math.max(voxel - 0.5, 0)), 0],
     [paintedHigh.map((voxel, axis) => Math.min(voxel + 0.5, dims[axis]! - 1)), 0],
   ];

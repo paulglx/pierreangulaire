@@ -154,6 +154,9 @@ test('int16 store keeps the slices it is handed and exposes them band by band', 
   expect(band.cellGrid).toEqual([2, 1, 1]);
   expect(band.cellRanges).toBeInstanceOf(Int16Array);
   expect([...band.cellRanges]).toEqual([-12, 210, -8, 211]);
+  expect(store.coarseCellSize).toBe(4);
+  expect(band.coarseGrid).toEqual([2, 1, 1]);
+  expect([...band.coarseRanges]).toEqual([-12, 210, -8, 211]);
   expect([...band.brickRanges]).toEqual([-12, 210, -8, 211]);
 });
 
@@ -217,6 +220,10 @@ test('band cell ranges cover each cell and the voxel plane past its far faces, a
   expect(band.cellGrid).toEqual([3, 1, 2]);
   expect(band.cellRanges).toBeInstanceOf(Uint8Array);
   expect([...band.cellRanges]).toEqual([0, 4, 0, 104, 0, 54, 4, 4, 4, 104, 4, 54]);
+  expect(store.coarseCellSize).toBe(8);
+  expect(band.coarseGrid).toEqual([2, 1, 1]);
+  expect(band.coarseRanges).toBeInstanceOf(Uint8Array);
+  expect([...band.coarseRanges]).toEqual([0, 104, 0, 54]);
   expect([...band.brickRanges]).toEqual([0, 104, 0, 54]);
 });
 

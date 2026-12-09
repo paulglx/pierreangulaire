@@ -28,6 +28,7 @@ struct Uniforms {
   cellSize: f32,
   tileDepth: f32,
   tiles: f32,
+  texelSize: vec2<f32>,
   labelLow: vec3<f32>,
   labelHigh: vec3<f32>,
 };
@@ -143,6 +144,7 @@ ${SHARED}
 ${RAY}
 override BLEND_MODE: u32;
 override DEBUG_VIEW: u32;
+override TILED: bool;
 const MIP = 0u;
 const MINIP = 1u;
 const AVERAGE = 2u;
@@ -157,10 +159,14 @@ fn tileOf(z: i32, tileDepth: f32) -> f32 {
 }
 
 fn gatherPlane(base: vec2<i32>, z: i32) -> vec4<f32> {
-  let tile = tileOf(z, U.tileDepth);
-  let corner = vec2<f32>(base) + vec2<f32>(1.0 + tile * U.dims.x, 1.0);
-  let uv = corner / vec2<f32>(U.dims.x * U.tiles, U.dims.y);
-  return vec4<f32>(textureGather(0, volume, volumeSampler, uv, z - i32(tile * U.tileDepth)));
+  var corner = vec2<f32>(base) + vec2<f32>(1.0);
+  var layer = z;
+  if (TILED) {
+    let tile = tileOf(z, U.tileDepth);
+    corner.x = corner.x + tile * U.dims.x;
+    layer = z - i32(tile * U.tileDepth);
+  }
+  return vec4<f32>(textureGather(0, volume, volumeSampler, corner * U.texelSize, layer));
 }
 
 fn sampleTrilinear(q: vec3<f32>) -> f32 {
@@ -186,9 +192,12 @@ fn cellCoord(q: vec3<f32>) -> vec3<i32> {
 }
 
 fn cellRangeAt(cc: vec3<i32>) -> vec2<f32> {
-  let tileCells = U.tileDepth / U.cellSize;
-  let tile = i32(tileOf(cc.z, tileCells));
-  let texel = vec3<i32>(cc.x + tile * i32(U.cellsPerAxis.x), cc.y, cc.z - tile * i32(tileCells));
+  var texel = cc;
+  if (TILED) {
+    let tileCells = U.tileDepth / U.cellSize;
+    let tile = i32(tileOf(cc.z, tileCells));
+    texel = vec3<i32>(cc.x + tile * i32(U.cellsPerAxis.x), cc.y, cc.z - tile * i32(tileCells));
+  }
   let raw = vec2<f32>(textureLoad(cellRange, texel, 0).xy) * U.rescaleSlope + U.rescaleIntercept;
   return vec2<f32>(min(raw.x, raw.y), max(raw.x, raw.y));
 }
@@ -251,7 +260,7 @@ fn fs(in: VertexOut) -> @location(0) vec4<f32> {
   var cell = vec2<f32>(0.0);
   var debugAlpha = 0.0;
   let walkEverything = DEBUG_VIEW == 1u;
-  let gateCells = BLEND_MODE == COMPOSITE;
+  let gateCells = BLEND_MODE != AVERAGE;
 
   var i = ray.first;
   loop {

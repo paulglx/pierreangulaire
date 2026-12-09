@@ -7,12 +7,15 @@ export type BrickState = (typeof BrickState)[keyof typeof BrickState];
 export type VoxelArray = Int16Array | Uint16Array | Uint8Array | Float32Array;
 
 export const CELL_SIZE = 4;
+const COARSE_CELL_SIZE = 8;
 
 export interface BandRegion {
   readonly z: number;
   readonly slices: readonly VoxelArray[];
   readonly cellGrid: readonly [number, number, number];
   readonly cellRanges: VoxelArray;
+  readonly coarseGrid: readonly [number, number, number];
+  readonly coarseRanges: VoxelArray;
   readonly brickRanges: Float64Array;
 }
 
@@ -64,6 +67,15 @@ function cellsTouching(plane: number, cellCount: number): number[] {
   return cells;
 }
 
+function packRanges(format: VolumeFormat, lo: Float64Array, hi: Float64Array): VoxelArray {
+  const ranges = createVoxelArray(format, lo.length * 2);
+  for (let cell = 0; cell < lo.length; cell++) {
+    ranges[cell * 2] = lo[cell]!;
+    ranges[cell * 2 + 1] = hi[cell]!;
+  }
+  return ranges;
+}
+
 export function bytesPerVoxel(format: VolumeFormat): number {
   return VOXEL_ARRAYS[format].BYTES_PER_ELEMENT;
 }
@@ -76,6 +88,7 @@ export class BrickStore {
   readonly geometry: VolumeGeometry;
   readonly format: VolumeFormat;
   readonly brickSize: number;
+  readonly coarseCellSize: number;
   readonly bricksPerAxis: readonly [number, number, number];
 
   private readonly slices: (VoxelArray | null)[];
@@ -90,6 +103,7 @@ export class BrickStore {
     this.geometry = geometry;
     this.format = format;
     this.brickSize = brickSize;
+    this.coarseCellSize = brickSize % COARSE_CELL_SIZE === 0 ? COARSE_CELL_SIZE : CELL_SIZE;
     this.bricksPerAxis = brickGridSize(geometry.dims, brickSize);
     const brickCount = this.bricksPerAxis[0] * this.bricksPerAxis[1] * this.bricksPerAxis[2];
     this.slices = Array.from({ length: geometry.dims[2] }, () => null);
@@ -190,11 +204,29 @@ export class BrickStore {
         }
       }
     }
-    const cellRanges = createVoxelArray(this.format, lo.length * 2);
-    for (let cell = 0; cell < lo.length; cell++) {
-      cellRanges[cell * 2] = lo[cell]!;
-      cellRanges[cell * 2 + 1] = hi[cell]!;
+    const cellRanges = packRanges(this.format, lo, hi);
+    const cellsPerCoarse = this.coarseCellSize / CELL_SIZE;
+    const coarseGrid: [number, number, number] = [
+      Math.ceil(cx / cellsPerCoarse),
+      Math.ceil(cy / cellsPerCoarse),
+      Math.ceil(cz / cellsPerCoarse),
+    ];
+    const [gx, gy, gz] = coarseGrid;
+    const coarseLo = new Float64Array(gx * gy * gz).fill(Number.POSITIVE_INFINITY);
+    const coarseHi = new Float64Array(gx * gy * gz).fill(Number.NEGATIVE_INFINITY);
+    for (let c = 0; c < cz; c++) {
+      for (let b = 0; b < cy; b++) {
+        const coarseRow =
+          (Math.floor(c / cellsPerCoarse) * gy + Math.floor(b / cellsPerCoarse)) * gx;
+        const cellRow = (c * cy + b) * cx;
+        for (let a = 0; a < cx; a++) {
+          const coarse = coarseRow + Math.floor(a / cellsPerCoarse);
+          if (lo[cellRow + a]! < coarseLo[coarse]!) coarseLo[coarse] = lo[cellRow + a]!;
+          if (hi[cellRow + a]! > coarseHi[coarse]!) coarseHi[coarse] = hi[cellRow + a]!;
+        }
+      }
     }
+    const coarseRanges = packRanges(this.format, coarseLo, coarseHi);
     const [nbx, nby] = this.bricksPerAxis;
     const cellsPerBrick = this.brickSize / CELL_SIZE;
     const brickRanges = new Float64Array(nbx * nby * 2);
@@ -217,7 +249,7 @@ export class BrickStore {
         brickRanges[(bx + by * nbx) * 2 + 1] = max;
       }
     }
-    return { z, slices, cellGrid, cellRanges, brickRanges };
+    return { z, slices, cellGrid, cellRanges, coarseGrid, coarseRanges, brickRanges };
   }
 
   sampleVoxel(i: number, j: number, k: number): number {
