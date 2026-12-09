@@ -87,6 +87,10 @@ export function paintRandomPhantoms(
     const stop = (): void => {
       for (const worker of workers) worker.terminate();
     };
+    const finish = (): void => {
+      stop();
+      resolve();
+    };
     const dispatch = (worker: Worker): void => {
       if (dispatched >= count) return;
       dispatched++;
@@ -95,19 +99,11 @@ export function paintRandomPhantoms(
 
     for (const worker of workers) {
       worker.addEventListener('message', (event: MessageEvent<PhantomCells>) => {
-        if (!isActive()) {
-          stop();
-          resolve();
-          return;
-        }
+        if (!isActive()) return finish();
         painted++;
         onPainted(paintCells(volume, event.data), painted);
-        if (painted === count) {
-          stop();
-          resolve();
-          return;
-        }
-        dispatch(worker);
+        if (painted === count) finish();
+        else dispatch(worker);
       });
       worker.addEventListener('error', (event) => {
         stop();

@@ -1,4 +1,4 @@
-import { brickBounds, brickGridSize } from './brick-store';
+import { type BrickBounds, brickBounds, brickGridSize } from './brick-store';
 import { type VolumeGeometry, worldToIndex } from './geometry';
 import type { Vec3 } from './math';
 
@@ -69,6 +69,10 @@ function buildDefaultLabelTable(): Float32Array {
     writeLabel(table, segment, defaultStyle(segment));
   }
   return table;
+}
+
+function emptySlots([w, h, d]: readonly [number, number, number]): Uint16Array {
+  return new Uint16Array(w * h * d * OVERLAP_DEPTH);
 }
 
 let sharedDefaultTable: Float32Array | undefined;
@@ -143,7 +147,7 @@ export class Segmentation {
           const wy = (j - center[1]) * sy;
           const wz = (k - center[2]) * sz;
           if (wx * wx + wy * wy + wz * wz > radiusSq) continue;
-          this.addToSlots(i, j, k, segment);
+          this.paintVoxel(i, j, k, segment);
         }
       }
     }
@@ -173,7 +177,7 @@ export class Segmentation {
         const row = (j + k * h) * w;
         for (let i = i0; i < i1; i++) {
           if (mask[row + i] === 0) continue;
-          this.addToSlots(ox + i, oy + j, oz + k, segment);
+          this.paintVoxel(ox + i, oy + j, oz + k, segment);
         }
       }
     }
@@ -198,25 +202,22 @@ export class Segmentation {
   }
 
   readBrick(linearIndex: number): SegmentationBrickRegion {
-    const { origin, size } = brickBounds(
-      this.geometry.dims,
-      this.brickSize,
-      this.bricksPerAxis,
-      linearIndex,
-    );
-    const [w, h, d] = size;
-    const data = this.bricks[linearIndex] ?? new Uint16Array(w * h * d * OVERLAP_DEPTH);
+    const { origin, size } = this.boundsOf(linearIndex);
+    const data = this.bricks[linearIndex] ?? emptySlots(size);
     return { origin, size, data };
   }
 
+  private boundsOf(linearIndex: number): BrickBounds {
+    return brickBounds(this.geometry.dims, this.brickSize, this.bricksPerAxis, linearIndex);
+  }
+
   private allocateBrick(index: number): Uint16Array {
-    const { size } = brickBounds(this.geometry.dims, this.brickSize, this.bricksPerAxis, index);
-    const brick = new Uint16Array(size[0] * size[1] * size[2] * OVERLAP_DEPTH);
+    const brick = emptySlots(this.boundsOf(index).size);
     this.bricks[index] = brick;
     return brick;
   }
 
-  private addToSlots(i: number, j: number, k: number, segment: number): void {
+  private paintVoxel(i: number, j: number, k: number, segment: number): void {
     const size = this.brickSize;
     const [dx, dy] = this.geometry.dims;
     const [nbx, nby] = this.bricksPerAxis;
@@ -243,7 +244,7 @@ export class Segmentation {
     if (replaced === 0) this.slotsPerBrick[brickIndex] = this.slotsPerBrick[brickIndex]! + 1;
     else this.voxelsPerSegment[replaced] = this.voxelsPerSegment[replaced]! - 1;
     this.voxelsPerSegment[segment] = this.voxelsPerSegment[segment]! + 1;
-    this.touch(brickIndex, li, lj, lk);
+    this.growDirtyBox(brickIndex, li, lj, lk);
   }
 
   private dirtyBoxOf(brickIndex: number, i: number, j: number, k: number): DirtyBox {
@@ -254,7 +255,7 @@ export class Segmentation {
     return box;
   }
 
-  private touch(brickIndex: number, i: number, j: number, k: number): void {
+  private growDirtyBox(brickIndex: number, i: number, j: number, k: number): void {
     if (brickIndex !== this.lastDirtyBrick) {
       this.lastDirtyBox = this.dirtyBoxOf(brickIndex, i, j, k);
       this.lastDirtyBrick = brickIndex;

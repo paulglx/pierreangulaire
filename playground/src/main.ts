@@ -38,6 +38,7 @@ import {
 } from 'lucide';
 import { decodeSeries, openSeries, type Series, type SliceLoad } from './dicom';
 import { paintRandomPhantoms } from './phantom-pool';
+import { dot, rotateAroundAxis } from './vec3';
 import './style.css';
 
 const statusEl = document.querySelector<HTMLDivElement>('#status')!;
@@ -206,8 +207,16 @@ function setStatus(message: string): void {
   statusEl.textContent = message;
 }
 
-function setErrorStatus(error: unknown, fallback: string): void {
-  setStatus(error instanceof Error ? error.message : fallback);
+async function reportingFailure<T>(
+  work: () => Promise<T>,
+  fallback: string,
+): Promise<T | undefined> {
+  try {
+    return await work();
+  } catch (error) {
+    setStatus(error instanceof Error ? error.message : fallback);
+    return undefined;
+  }
 }
 
 function oncePerFrame(callback: () => void): { request(): void; cancel(): void } {
@@ -227,30 +236,11 @@ function oncePerFrame(callback: () => void): { request(): void; cancel(): void }
   };
 }
 
-function dotVec(a: Vec3, b: Vec3): number {
-  return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-}
-
-function rotateAroundAxis(v: Vec3, axis: Vec3, angle: number): Vec3 {
-  const len = Math.hypot(axis[0], axis[1], axis[2]) || 1;
-  const kx = axis[0] / len;
-  const ky = axis[1] / len;
-  const kz = axis[2] / len;
-  const cos = Math.cos(angle);
-  const sin = Math.sin(angle);
-  const parallel = (kx * v[0] + ky * v[1] + kz * v[2]) * (1 - cos);
-  return [
-    v[0] * cos + (ky * v[2] - kz * v[1]) * sin + kx * parallel,
-    v[1] * cos + (kz * v[0] - kx * v[2]) * sin + ky * parallel,
-    v[2] * cos + (kx * v[1] - ky * v[0]) * sin + kz * parallel,
-  ];
-}
-
 function halfExtentAlong(volume: Volume, normal: Vec3): number {
   const { dims, spacing, direction } = volume.geometry;
   let total = 0;
   for (let axis = 0; axis < 3; axis++) {
-    total += Math.abs(dotVec(direction[axis]!, normal)) * dims[axis]! * spacing[axis]!;
+    total += Math.abs(dot(direction[axis]!, normal)) * dims[axis]! * spacing[axis]!;
   }
   return 0.5 * total;
 }
@@ -383,83 +373,84 @@ async function streamSlices(
   return completed;
 }
 
+async function readSeries(files: File[]): Promise<Series> {
+  let parsed = 0;
+  const progress = oncePerFrame(() => setStatus(`Reading headers ${parsed} / ${files.length}…`));
+  progress.request();
+  try {
+    return await openSeries(files, (count) => {
+      parsed = count;
+      progress.request();
+    });
+  } finally {
+    progress.cancel();
+  }
+}
+
+function closeActiveVolume(engine: RenderingEngine): void {
+  cancelActiveLoad();
+  for (const { viewport } of activeViewports) engine.destroyViewport(viewport.id);
+  activeViewports = [];
+  if (activeVolume) engine.destroyVolume(activeVolume.id);
+  activeVolume = null;
+  kebabAngle = 0;
+  kebabLast = 0;
+}
+
+function openViewport(
+  engine: RenderingEngine,
+  volume: Volume,
+  series: Series,
+  orientation: Orientation,
+): ActiveViewport {
+  const canvas = document.querySelector<HTMLCanvasElement>(`#${orientation}`)!;
+  const viewport = engine.createViewport({ id: orientation, canvas, volume, orientation });
+  viewport.setWindowLevel({ center: series.windowCenter, width: series.windowWidth });
+  viewport.setBlendMode(blendMode);
+  viewport.setSegmentationAntialiasing(antialiasEnabled);
+  viewport.setDebugView(DEBUG_VIEWS[debugViewIndex]!.view);
+  return {
+    viewport,
+    orientation,
+    baseNormal: viewport.camera.normal,
+    baseUp: viewport.camera.up,
+  };
+}
+
+function applyAutoWindow(min: number, max: number): void {
+  const center = (min + max) / 2;
+  const width = Math.max(1, max - min);
+  for (const { viewport } of activeViewports) viewport.setWindowLevel({ center, width });
+}
+
 async function open(files: File[]): Promise<void> {
   if (files.length === 0) return;
   cancelActiveLoad();
 
-  let parsed = 0;
-  const headerProgress = oncePerFrame(() =>
-    setStatus(`Reading headers ${parsed} / ${files.length}…`),
+  const series = await reportingFailure(() => readSeries(files), 'Failed to read DICOM files.');
+  if (!series) return;
+  const engine = await reportingFailure(
+    initRenderingEngine,
+    'Could not start the rendering engine.',
   );
-  headerProgress.request();
-  let series: Series;
-  try {
-    series = await openSeries(files, (count) => {
-      parsed = count;
-      headerProgress.request();
-    });
-  } catch (error) {
-    setErrorStatus(error, 'Failed to read DICOM files.');
-    return;
-  } finally {
-    headerProgress.cancel();
-  }
-
-  let engine;
-  try {
-    engine = await initRenderingEngine();
-  } catch (error) {
-    setErrorStatus(error, 'Could not start the rendering engine.');
-    return;
-  }
+  if (!engine) return;
 
   applyToolBindings(engine);
-  cancelActiveLoad();
-  for (const { viewport } of activeViewports) engine.destroyViewport(viewport.id);
-  activeViewports = [];
-  if (activeVolume) {
-    engine.destroyVolume(activeVolume.id);
-    activeVolume = null;
-  }
-  kebabAngle = 0;
-  kebabLast = 0;
-
+  closeActiveVolume(engine);
   const volume = engine.createVolume(series.geometry, series.format, series.rescale);
   activeVolume = volume;
-  const [dx, dy, dz] = series.geometry.dims;
-
-  for (const orientation of ORIENTATIONS) {
-    const canvas = document.querySelector<HTMLCanvasElement>(`#${orientation}`)!;
-    const viewport = engine.createViewport({ id: orientation, canvas, volume, orientation });
-    viewport.setWindowLevel({ center: series.windowCenter, width: series.windowWidth });
-    viewport.setBlendMode(blendMode);
-    viewport.setSegmentationAntialiasing(antialiasEnabled);
-    viewport.setDebugView(DEBUG_VIEWS[debugViewIndex]!.view);
-    activeViewports.push({
-      viewport,
-      orientation,
-      baseNormal: viewport.camera.normal,
-      baseUp: viewport.camera.up,
-    });
-  }
+  activeViewports = ORIENTATIONS.map((orientation) =>
+    openViewport(engine, volume, series, orientation),
+  );
   setSlabRange(volume);
 
-  const applyAutoWindow = (min: number, max: number): void => {
-    if (series.hasTaggedWindow) return;
-    const center = (min + max) / 2;
-    const width = Math.max(1, max - min);
-    for (const { viewport } of activeViewports) viewport.setWindowLevel({ center, width });
-  };
-
-  let completed: boolean;
-  try {
-    completed = await streamSlices(volume, series, applyAutoWindow);
-  } catch (error) {
-    setErrorStatus(error, 'Failed to decode DICOM slices.');
-    return;
-  }
+  const onRange = series.hasTaggedWindow ? () => {} : applyAutoWindow;
+  const completed = await reportingFailure(
+    () => streamSlices(volume, series, onRange),
+    'Failed to decode DICOM slices.',
+  );
   if (!completed) return;
-  setStatus(`${series.description} ${dx}×${dy}×${dz}`);
+  setStatus(`${series.description} ${series.geometry.dims.join('×')}`);
 }
 
 async function addRandomSegments(count: number): Promise<void> {
@@ -468,16 +459,16 @@ async function addRandomSegments(count: number): Promise<void> {
     setStatus('Open a volume before adding segments.');
     return;
   }
-  try {
-    await paintRandomPhantoms(
-      volume,
-      count,
-      () => activeVolume === volume,
-      (segment, painted) => setStatus(`Added segment ${segment} (${painted} / ${count})`),
-    );
-  } catch (error) {
-    setErrorStatus(error, 'Failed to add segments.');
-  }
+  await reportingFailure(
+    () =>
+      paintRandomPhantoms(
+        volume,
+        count,
+        () => activeVolume === volume,
+        (segment, painted) => setStatus(`Added segment ${segment} (${painted} / ${count})`),
+      ),
+    'Failed to add segments.',
+  );
 }
 
 function setAntialiasing(enabled: boolean): void {

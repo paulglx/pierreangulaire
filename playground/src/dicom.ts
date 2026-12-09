@@ -10,6 +10,7 @@ import {
   type SliceResponse,
   type SliceSource,
 } from './decode';
+import { cross, dot, normalize } from './vec3';
 
 export interface Series {
   geometry: VolumeGeometry;
@@ -50,19 +51,6 @@ const BIG_ENDIAN = '1.2.840.10008.1.2.2';
 function isUnsupportedTransferSyntax(transferSyntax: string): boolean {
   if (transferSyntax === RLE_LOSSLESS || JPEG_LOSSLESS.has(transferSyntax)) return false;
   return transferSyntax.startsWith(JPEG_FAMILY_PREFIX);
-}
-
-function cross(a: Vec3, b: Vec3): Vec3 {
-  return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
-}
-
-function dot(a: Vec3, b: Vec3): number {
-  return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-}
-
-function normalize(a: Vec3): Vec3 {
-  const length = Math.hypot(a[0], a[1], a[2]);
-  return length === 0 ? [0, 0, 0] : [a[0] / length, a[1] / length, a[2] / length];
 }
 
 function numbersFromString(value: string | undefined): number[] {
@@ -170,11 +158,9 @@ function buildGeometry(
   const columnSpacing = reference.pixelSpacing[1] ?? 1;
 
   const first = positions[0]!;
-  let sliceSpacing = reference.sliceThickness ?? 1;
-  if (positions.length > 1) {
-    const projectionGap = dot(positions[1]!, normal) - dot(first, normal);
-    if (Math.abs(projectionGap) > 1e-4) sliceSpacing = Math.abs(projectionGap);
-  }
+  const second = positions[1] ?? first;
+  const projectionGap = Math.abs(dot(second, normal) - dot(first, normal));
+  const sliceSpacing = projectionGap > 1e-4 ? projectionGap : (reference.sliceThickness ?? 1);
 
   return {
     dims: [columns, rows, positions.length],
@@ -267,15 +253,13 @@ export function decodeSeries(series: Series, onSlice: (slice: DecodedSlice) => v
     let finished = 0;
     let settled = false;
 
-    const settle = (): void => {
+    const settle = (outcome: () => void): void => {
+      if (settled) return;
       settled = true;
       for (const worker of workers) worker.terminate();
+      outcome();
     };
-    const fail = (message: string): void => {
-      if (settled) return;
-      settle();
-      reject(new Error(message));
-    };
+    const fail = (message: string): void => settle(() => reject(new Error(message)));
     const dispatch = (worker: Worker): void => {
       if (next >= series.sliceCount) return;
       const index = order[next++]!;
@@ -297,22 +281,14 @@ export function decodeSeries(series: Series, onSlice: (slice: DecodedSlice) => v
         }
         onSlice(response);
         finished++;
-        if (finished === series.sliceCount) {
-          settle();
-          resolve(true);
-          return;
-        }
-        dispatch(worker);
+        if (finished === series.sliceCount) settle(() => resolve(true));
+        else dispatch(worker);
       });
       worker.addEventListener('error', (event) => fail(event.message || 'Slice decoding failed.'));
       for (let i = 0; i < REQUESTS_PER_WORKER; i++) dispatch(worker);
     }
 
-    cancel = () => {
-      if (settled) return;
-      settle();
-      resolve(false);
-    };
+    cancel = () => settle(() => resolve(false));
   });
 
   return { done, cancel: () => cancel() };

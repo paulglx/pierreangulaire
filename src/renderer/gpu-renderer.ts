@@ -1,4 +1,4 @@
-import { brickCoord, bytesPerVoxel, CELL_SIZE } from '../brick-store';
+import { type BandRegion, brickCoord, bytesPerVoxel, CELL_SIZE } from '../brick-store';
 import { BlendMode } from '../blend';
 import type { VolumeFormat, VolumeGeometry } from '../geometry';
 import { dot, type Vec3 } from '../math';
@@ -152,17 +152,9 @@ export class GPURenderer implements Renderer {
     this.volumeSampler = this.device.createSampler();
     this.labelLayout = this.device.createBindGroupLayout({
       entries: [
-        {
-          binding: 0,
-          visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
-          buffer: { type: 'uniform' },
-        },
+        uniformEntry(),
         texture3dEntry(1, 'uint'),
-        {
-          binding: 2,
-          visibility: GPUShaderStage.FRAGMENT,
-          buffer: { type: 'read-only-storage' },
-        },
+        labelTableEntry(),
         texture3dEntry(3, 'unfilterable-float'),
         texture3dEntry(4, 'sint'),
       ],
@@ -193,19 +185,7 @@ export class GPURenderer implements Renderer {
       }),
     );
     const layout = this.device.createBindGroupLayout({
-      entries: [
-        {
-          binding: 0,
-          visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
-          buffer: { type: 'uniform' },
-        },
-        {
-          binding: 2,
-          visibility: GPUShaderStage.FRAGMENT,
-          buffer: { type: 'read-only-storage' },
-        },
-        ...projected,
-      ],
+      entries: [uniformEntry(), labelTableEntry(), ...projected],
     });
     const resolvePipeline = this.device.createRenderPipeline({
       layout: this.device.createPipelineLayout({ bindGroupLayouts: [layout] }),
@@ -232,11 +212,7 @@ export class GPURenderer implements Renderer {
     return getOrCreate(this.layouts, poolTexelType(format), () =>
       this.device.createBindGroupLayout({
         entries: [
-          {
-            binding: 0,
-            visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
-            buffer: { type: 'uniform' },
-          },
+          uniformEntry(),
           {
             binding: 1,
             visibility: GPUShaderStage.FRAGMENT,
@@ -281,25 +257,15 @@ export class GPURenderer implements Renderer {
   }
 
   onVolumeCreated(volume: Volume): void {
-    const [nbx, nby, nbz] = volume.store.bricksPerAxis;
-    const { brickCount } = volume.store;
+    const { brickCount, brickSize, coarseCellSize } = volume.store;
     const [dx, dy, dz] = volume.geometry.dims;
-    const { maxTextureDimension2D, maxTextureDimension3D, maxTextureArrayLayers } =
-      this.device.limits;
-    const tiling = depthTiling(volume.geometry.dims, volume.store.brickSize, maxTextureArrayLayers);
+    const tiling = depthTiling(
+      volume.geometry.dims,
+      brickSize,
+      this.device.limits.maxTextureArrayLayers,
+    );
     const { tiles, tileDepth } = tiling;
-    const cellWidth = Math.ceil(dx / CELL_SIZE) * tiles;
-    const { coarseCellSize } = volume.store;
-    if (dy > maxTextureDimension2D || tiles * dx > maxTextureDimension2D) {
-      throw new Error(
-        `Volume ${dx}×${dy}×${dz} exceeds the device's texture limit of ${maxTextureDimension2D} even with its depth folded into ${tiles} tiles.`,
-      );
-    }
-    if (cellWidth > maxTextureDimension3D) {
-      throw new Error(
-        `Volume ${dx}×${dy}×${dz} needs a cell-range texture ${cellWidth} wide, over the device's 3D texture limit of ${maxTextureDimension3D}.`,
-      );
-    }
+    this.assertFitsDevice(volume.geometry.dims, tiles);
     const depth = Math.min(tileDepth, dz);
     const pool = this.device.createTexture({
       size: { width: dx * tiles, height: dy, depthOrArrayLayers: depth },
@@ -318,18 +284,8 @@ export class GPURenderer implements Renderer {
         usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
       }),
     ) as [GPUTexture, GPUTexture];
-    const rangeTexture = this.device.createTexture({
-      size: { width: nbx, height: nby, depthOrArrayLayers: nbz },
-      dimension: '3d',
-      format: 'rgba32float',
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
-    });
-    const pageTexture = this.device.createTexture({
-      size: { width: nbx, height: nby, depthOrArrayLayers: nbz },
-      dimension: '3d',
-      format: 'r32sint',
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
-    });
+    const rangeTexture = this.createBrickGridTexture(volume.store.bricksPerAxis, 'rgba32float');
+    const pageTexture = this.createBrickGridTexture(volume.store.bricksPerAxis, 'r32sint');
     this.volumes.set(volume.id, {
       format: volume.format,
       tiling,
@@ -358,6 +314,33 @@ export class GPURenderer implements Renderer {
     });
   }
 
+  private assertFitsDevice([dx, dy, dz]: Vec3, tiles: number): void {
+    const { maxTextureDimension2D, maxTextureDimension3D } = this.device.limits;
+    if (dy > maxTextureDimension2D || tiles * dx > maxTextureDimension2D) {
+      throw new Error(
+        `Volume ${dx}×${dy}×${dz} exceeds the device's texture limit of ${maxTextureDimension2D} even with its depth folded into ${tiles} tiles.`,
+      );
+    }
+    const cellWidth = Math.ceil(dx / CELL_SIZE) * tiles;
+    if (cellWidth > maxTextureDimension3D) {
+      throw new Error(
+        `Volume ${dx}×${dy}×${dz} needs a cell-range texture ${cellWidth} wide, over the device's 3D texture limit of ${maxTextureDimension3D}.`,
+      );
+    }
+  }
+
+  private createBrickGridTexture(
+    [nbx, nby, nbz]: readonly [number, number, number],
+    format: GPUTextureFormat,
+  ): GPUTexture {
+    return this.device.createTexture({
+      size: { width: nbx, height: nby, depthOrArrayLayers: nbz },
+      dimension: '3d',
+      format,
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    });
+  }
+
   onVolumeDestroyed(id: string): void {
     const resource = this.volumes.get(id);
     if (!resource) return;
@@ -368,10 +351,15 @@ export class GPURenderer implements Renderer {
   uploadBand(volume: Volume, bz: number): void {
     const resource = this.volumes.get(volume.id);
     if (!resource) return;
-    const [nbx, nby] = volume.store.bricksPerAxis;
+    const band = volume.store.readBand(bz);
+    this.writeBandSlices(resource, volume, band);
+    this.writeBandCellRanges(resource, volume, band);
+    this.writeBandBrickRanges(resource, volume, bz, band.brickRanges);
+  }
+
+  private writeBandSlices(resource: VolumeResource, volume: Volume, band: BandRegion): void {
     const texelBytes = bytesPerVoxel(volume.format);
     const [dx, dy] = volume.geometry.dims;
-    const band = volume.store.readBand(bz);
     for (let s = 0; s < band.slices.length; s++) {
       this.device.queue.writeTexture(
         {
@@ -383,6 +371,11 @@ export class GPURenderer implements Renderer {
         { width: dx, height: dy, depthOrArrayLayers: 1 },
       );
     }
+  }
+
+  private writeBandCellRanges(resource: VolumeResource, volume: Volume, band: BandRegion): void {
+    const texelBytes = bytesPerVoxel(volume.format);
+    const [dx] = volume.geometry.dims;
     const rangeLevels = [
       [resource.cellTexture, CELL_SIZE, band.cellGrid, band.cellRanges],
       [resource.coarseTexture, volume.store.coarseCellSize, band.coarseGrid, band.coarseRanges],
@@ -402,10 +395,19 @@ export class GPURenderer implements Renderer {
         { width: cx, height: cy, depthOrArrayLayers: cz },
       );
     }
+  }
+
+  private writeBandBrickRanges(
+    resource: VolumeResource,
+    volume: Volume,
+    bz: number,
+    brickRanges: Float64Array,
+  ): void {
+    const [nbx, nby] = volume.store.bricksPerAxis;
     const firstBrick = bz * nbx * nby;
     for (let b = 0; b < nbx * nby; b++) {
-      const lo = applyRescale(volume.rescale, band.brickRanges[b * 2]!);
-      const hi = applyRescale(volume.rescale, band.brickRanges[b * 2 + 1]!);
+      const lo = applyRescale(volume.rescale, brickRanges[b * 2]!);
+      const hi = applyRescale(volume.rescale, brickRanges[b * 2 + 1]!);
       const texel = (firstBrick + b) * RANGE_FLOATS;
       resource.rangeData[texel] = Math.min(lo, hi);
       resource.rangeData[texel + 1] = Math.max(lo, hi);
@@ -435,12 +437,7 @@ export class GPURenderer implements Renderer {
       const brick = volume.segmentation.readBrick(index);
       const [w, h] = brick.size;
       const [ox, oy, oz] = region.offset;
-      brick.origin.forEach((brickStart, axis) => {
-        const first = brickStart + region.offset[axis]!;
-        const last = first + region.size[axis]! - 1;
-        resource.paintedLow[axis] = Math.min(resource.paintedLow[axis]!, first);
-        resource.paintedHigh[axis] = Math.max(resource.paintedHigh[axis]!, last);
-      });
+      growPaintedBounds(resource, brick.origin, region);
       const slot = this.segSlotOf(resource, grid, index);
       this.device.queue.writeTexture(
         {
@@ -459,12 +456,21 @@ export class GPURenderer implements Renderer {
         },
         { width: region.size[0], height: region.size[1], depthOrArrayLayers: region.size[2] },
       );
-      const occupied = volume.segmentation.brickOccupied(index) ? 1 : 0;
-      if (resource.rangeData[index * RANGE_FLOATS + 2] !== occupied) {
-        resource.rangeData[index * RANGE_FLOATS + 2] = occupied;
-        this.writeRangeTexel(resource, grid, index);
-      }
+      this.syncBrickOccupancy(resource, grid, index, volume.segmentation.brickOccupied(index));
     }
+  }
+
+  private syncBrickOccupancy(
+    resource: VolumeResource,
+    grid: readonly [number, number, number],
+    index: number,
+    isOccupied: boolean,
+  ): void {
+    const occupied = isOccupied ? 1 : 0;
+    const texel = index * RANGE_FLOATS + 2;
+    if (resource.rangeData[texel] === occupied) return;
+    resource.rangeData[texel] = occupied;
+    this.writeRangeTexel(resource, grid, index);
   }
 
   private segSlotOf(
@@ -764,6 +770,19 @@ async function readFrameTiming(viewport: Viewport, timing: FrameTiming): Promise
   }
 }
 
+function growPaintedBounds(
+  resource: VolumeResource,
+  brickOrigin: readonly [number, number, number],
+  region: SegmentationDirtyRegion,
+): void {
+  brickOrigin.forEach((brickStart, axis) => {
+    const first = brickStart + region.offset[axis]!;
+    const last = first + region.size[axis]! - 1;
+    resource.paintedLow[axis] = Math.min(resource.paintedLow[axis]!, first);
+    resource.paintedHigh[axis] = Math.max(resource.paintedHigh[axis]!, last);
+  });
+}
+
 function releaseVolumeResource(resource: VolumeResource): void {
   resource.pool.destroy();
   resource.cellTexture.destroy();
@@ -825,6 +844,22 @@ function drawFullscreen(
   pass.setBindGroup(0, bindGroup);
   pass.draw(3);
   pass.end();
+}
+
+function uniformEntry(): GPUBindGroupLayoutEntry {
+  return {
+    binding: 0,
+    visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+    buffer: { type: 'uniform' },
+  };
+}
+
+function labelTableEntry(): GPUBindGroupLayoutEntry {
+  return {
+    binding: 2,
+    visibility: GPUShaderStage.FRAGMENT,
+    buffer: { type: 'read-only-storage' },
+  };
 }
 
 function texture3dEntry(

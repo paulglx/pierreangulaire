@@ -77,6 +77,10 @@ function isEditable(target: EventTarget | null): boolean {
   return element?.closest?.(EDITABLE_SELECTOR) != null;
 }
 
+function preventAutoscroll(event: MouseEvent): void {
+  if (BUTTONS[event.button] === 'auxiliary') event.preventDefault();
+}
+
 export class ToolManager {
   private readonly registrations = new Map<Tool, Registration>();
   private readonly boundTools = new Map<string, BoundTool>();
@@ -102,16 +106,7 @@ export class ToolManager {
   setActive(tool: Tool, bindings: readonly Binding[]): void {
     const registration = this.registrationOf(tool);
     for (const binding of bindings) this.assertSupported(tool, binding);
-    const claimed = new Set(bindings.map(bindingKey));
-    for (const [other, otherRegistration] of this.registrations) {
-      if (other === tool) continue;
-      otherRegistration.bindings = otherRegistration.bindings.filter(
-        (binding) => !claimed.has(bindingKey(binding)),
-      );
-      if (otherRegistration.state === 'active' && otherRegistration.bindings.length === 0) {
-        otherRegistration.state = 'passive';
-      }
-    }
+    this.releaseFromOtherTools(tool, bindings);
     registration.bindings = [...bindings];
     registration.state = bindings.length > 0 ? 'active' : 'passive';
     this.rebuildBoundTools();
@@ -138,7 +133,7 @@ export class ToolManager {
       [canvas, 'pointerleave', () => this.onPointerLeave(viewport)],
       [canvas, 'wheel', (event) => this.onWheel(viewport, event as WheelEvent), { passive: false }],
       [canvas, 'contextmenu', (event) => event.preventDefault()],
-      [canvas, 'mousedown', (event) => this.onMouseDown(event as MouseEvent)],
+      [canvas, 'mousedown', (event) => preventAutoscroll(event as MouseEvent)],
     ];
     if (document) {
       listeners.push([
@@ -180,6 +175,17 @@ export class ToolManager {
     const supported = 'button' in binding ? tool.beginDrag !== undefined : tool.step !== undefined;
     if (!supported) {
       throw new Error(`Tool ${tool.name} does not support the ${triggerKey(binding)} trigger.`);
+    }
+  }
+
+  private releaseFromOtherTools(tool: Tool, bindings: readonly Binding[]): void {
+    const claimed = new Set(bindings.map(bindingKey));
+    for (const [other, registration] of this.registrations) {
+      if (other === tool || registration.state !== 'active') continue;
+      registration.bindings = registration.bindings.filter(
+        (binding) => !claimed.has(bindingKey(binding)),
+      );
+      if (registration.bindings.length === 0) registration.state = 'passive';
     }
   }
 
@@ -248,10 +254,6 @@ export class ToolManager {
 
   private onPointerLeave(viewport: Viewport): void {
     if (this.hover?.viewport === viewport && this.gesture?.viewport !== viewport) this.hover = null;
-  }
-
-  private onMouseDown(event: MouseEvent): void {
-    if (event.button === 1) event.preventDefault();
   }
 
   private onWheel(viewport: Viewport, event: WheelEvent): void {

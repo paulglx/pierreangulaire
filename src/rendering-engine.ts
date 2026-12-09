@@ -111,19 +111,27 @@ export class RenderingEngine {
     for (const viewport of targets) viewport.dirty = false;
   }
 
-  private uploadDirtyVoxels(): void {
-    let bandUploaded = false;
+  private uploadNextDirtyBand(): void {
     for (const volume of this.volumes.values()) {
-      const band = bandUploaded ? undefined : volume.store.takeDirtyBand();
-      if (band !== undefined) {
-        this.renderer.uploadBand(volume, band);
-        bandUploaded = true;
-      }
-      const segDirty = volume.segmentation.takeDirtyRegions();
-      if (segDirty.length > 0) this.renderer.uploadSegmentationRegions(volume, segDirty);
-      if (band === undefined && segDirty.length === 0) continue;
-      for (const viewport of this.viewportsOf(volume)) viewport.markDirty();
+      const band = volume.store.takeDirtyBand();
+      if (band === undefined) continue;
+      this.renderer.uploadBand(volume, band);
+      this.markViewportsDirty(volume);
+      return;
     }
+  }
+
+  private uploadDirtySegmentations(): void {
+    for (const volume of this.volumes.values()) {
+      const regions = volume.segmentation.takeDirtyRegions();
+      if (regions.length === 0) continue;
+      this.renderer.uploadSegmentationRegions(volume, regions);
+      this.markViewportsDirty(volume);
+    }
+  }
+
+  private markViewportsDirty(volume: Volume): void {
+    for (const viewport of this.viewportsOf(volume)) viewport.markDirty();
   }
 
   private viewportsOf(volume: Volume): Viewport[] {
@@ -150,7 +158,8 @@ export class RenderingEngine {
   private startLoop(): void {
     const frame = (): void => {
       if (this.destroyed) return;
-      this.uploadDirtyVoxels();
+      this.uploadNextDirtyBand();
+      this.uploadDirtySegmentations();
       this.render();
       this.rafHandle = requestAnimationFrame(frame);
     };

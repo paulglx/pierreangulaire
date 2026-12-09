@@ -109,38 +109,20 @@ interface HuffmanTable {
 }
 
 function buildHuffmanTable(counts: number[], values: number[]): HuffmanTable {
-  const sizes: number[] = [];
-  for (let length = 1; length <= 16; length++) {
-    for (let i = 0; i < counts[length]!; i++) sizes.push(length);
-  }
-
-  const codes: number[] = [];
-  let code = 0;
-  let k = 0;
-  if (sizes.length > 0) {
-    let size = sizes[0]!;
-    while (k < sizes.length) {
-      while (k < sizes.length && sizes[k] === size) {
-        codes.push(code);
-        code++;
-        k++;
-      }
-      code <<= 1;
-      size++;
-    }
-  }
-
   const maxCode = new Int32Array(17).fill(-1);
   const minCode = new Int32Array(17);
   const valuePointer = new Int32Array(17);
+  let code = 0;
   let offset = 0;
   for (let length = 1; length <= 16; length++) {
-    if (counts[length]! > 0) {
+    const count = counts[length]!;
+    if (count > 0) {
       valuePointer[length] = offset;
-      minCode[length] = codes[offset]!;
-      offset += counts[length]!;
-      maxCode[length] = codes[offset - 1]!;
+      minCode[length] = code;
+      maxCode[length] = code + count - 1;
     }
+    offset += count;
+    code = (code + count) << 1;
   }
   return { maxCode, minCode, valuePointer, values };
 }
@@ -208,17 +190,12 @@ class JpegBitReader {
   restart(): void {
     this.bitCount = 0;
     this.bitBuffer = 0;
-    while (
-      this.pos + 1 < this.data.length &&
-      !(
-        this.data[this.pos] === 0xff &&
-        this.data[this.pos + 1]! >= 0xd0 &&
-        this.data[this.pos + 1]! <= 0xd7
-      )
-    ) {
-      this.pos++;
-    }
+    while (this.pos + 1 < this.data.length && !this.atRestartMarker()) this.pos++;
     this.pos += 2;
+  }
+
+  private atRestartMarker(): boolean {
+    return this.data[this.pos] === 0xff && isRestartMarker(this.data[this.pos + 1]!);
   }
 }
 
@@ -239,121 +216,132 @@ function receiveAndExtend(reader: JpegBitReader, magnitude: number): number {
   return value < 1 << (magnitude - 1) ? value - (1 << magnitude) + 1 : value;
 }
 
-function predict(selection: number, left: number, above: number, aboveLeft: number): number {
-  switch (selection) {
-    case 2:
-      return above;
-    case 3:
-      return aboveLeft;
-    case 4:
-      return left + above - aboveLeft;
-    case 5:
-      return left + ((above - aboveLeft) >> 1);
-    case 6:
-      return above + ((left - aboveLeft) >> 1);
-    case 7:
-      return (left + above) >> 1;
-    default:
-      return left;
+type Predictor = (left: number, above: number, aboveLeft: number) => number;
+
+const PREDICT_LEFT: Predictor = (left) => left;
+const PREDICT_ABOVE: Predictor = (_left, above) => above;
+
+const PREDICTORS: Record<number, Predictor> = {
+  2: PREDICT_ABOVE,
+  3: (_left, _above, aboveLeft) => aboveLeft,
+  4: (left, above, aboveLeft) => left + above - aboveLeft,
+  5: (left, above, aboveLeft) => left + ((above - aboveLeft) >> 1),
+  6: (left, above, aboveLeft) => above + ((left - aboveLeft) >> 1),
+  7: (left, above) => (left + above) >> 1,
+};
+
+function predictorAt(index: number, width: number, interior: Predictor): Predictor {
+  if (index % width === 0) return PREDICT_ABOVE;
+  return index < width ? PREDICT_LEFT : interior;
+}
+
+function isRestartMarker(marker: number): boolean {
+  return marker >= 0xd0 && marker <= 0xd7;
+}
+
+function hasNoSegment(marker: number): boolean {
+  return marker === 0xd9 || marker === 0x01 || isRestartMarker(marker);
+}
+
+function uint16At(data: Uint8Array, pos: number): number {
+  return (data[pos]! << 8) | data[pos + 1]!;
+}
+
+interface LosslessScan {
+  precision: number;
+  width: number;
+  height: number;
+  componentCount: number;
+  restartInterval: number;
+  predictor: number;
+  pointTransform: number;
+  tableId: number;
+  dataStart: number;
+  tables: Map<number, HuffmanTable>;
+}
+
+type SegmentParser = (scan: LosslessScan, data: Uint8Array, start: number, end: number) => void;
+
+const SEGMENT_PARSERS: Record<number, SegmentParser> = {
+  0xc3: (scan, data, start) => {
+    scan.precision = data[start]!;
+    scan.height = uint16At(data, start + 1);
+    scan.width = uint16At(data, start + 3);
+    scan.componentCount = data[start + 5]!;
+  },
+  0xc4: (scan, data, start, end) => parseHuffmanTables(data, start, end, scan.tables),
+  0xdd: (scan, data, start) => {
+    scan.restartInterval = uint16At(data, start);
+  },
+  0xda: (scan, data, start, end) => {
+    const afterComponents = start + 1 + data[start]! * 2;
+    scan.tableId = data[start + 2]! >> 4;
+    scan.predictor = data[afterComponents]!;
+    scan.pointTransform = data[afterComponents + 2]! & 0x0f;
+    scan.dataStart = end;
+  },
+};
+
+function parseLosslessScan(encoded: Uint8Array): LosslessScan {
+  if (uint16At(encoded, 0) !== 0xffd8) throw new Error('Not a JPEG stream (missing SOI marker).');
+  const scan: LosslessScan = {
+    precision: 0,
+    width: 0,
+    height: 0,
+    componentCount: 0,
+    restartInterval: 0,
+    predictor: 1,
+    pointTransform: 0,
+    tableId: 0,
+    dataStart: -1,
+    tables: new Map(),
+  };
+  let pos = 2;
+  while (pos + 1 < encoded.length && scan.dataStart < 0) {
+    const marker = encoded[pos + 1]!;
+    if (encoded[pos] !== 0xff) {
+      pos++;
+    } else if (hasNoSegment(marker)) {
+      pos += 2;
+    } else {
+      const segmentStart = pos + 4;
+      pos += 2 + uint16At(encoded, pos + 2);
+      SEGMENT_PARSERS[marker]?.(scan, encoded, segmentStart, pos);
+    }
   }
+  return scan;
 }
 
 export function decodeJpegLossless(encoded: Uint8Array, info: FrameInfo): PixelSamples {
-  let pos = 0;
-  const read16 = (): number => {
-    const value = (encoded[pos]! << 8) | encoded[pos + 1]!;
-    pos += 2;
-    return value;
-  };
-
-  if (read16() !== 0xffd8) throw new Error('Not a JPEG stream (missing SOI marker).');
-
-  let precision = 0;
-  let width = 0;
-  let height = 0;
-  let componentCount = 0;
-  let restartInterval = 0;
-  let predictor = 1;
-  let pointTransform = 0;
-  let tableId = 0;
-  let scanStart = -1;
-  const tables = new Map<number, HuffmanTable>();
-
-  while (pos + 1 < encoded.length && scanStart < 0) {
-    if (encoded[pos] !== 0xff) {
-      pos++;
-      continue;
-    }
-    const marker = encoded[pos + 1]!;
-    pos += 2;
-    if (marker === 0xd9 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
-
-    const segmentEnd = pos + read16();
-    if (marker === 0xc3) {
-      precision = encoded[pos]!;
-      height = (encoded[pos + 1]! << 8) | encoded[pos + 2]!;
-      width = (encoded[pos + 3]! << 8) | encoded[pos + 4]!;
-      componentCount = encoded[pos + 5]!;
-    } else if (marker === 0xc4) {
-      parseHuffmanTables(encoded, pos, segmentEnd, tables);
-    } else if (marker === 0xdd) {
-      restartInterval = (encoded[pos]! << 8) | encoded[pos + 1]!;
-    } else if (marker === 0xda) {
-      const scanComponents = encoded[pos]!;
-      tableId = encoded[pos + 2]! >> 4;
-      const afterComponents = pos + 1 + scanComponents * 2;
-      predictor = encoded[afterComponents]!;
-      pointTransform = encoded[afterComponents + 2]! & 0x0f;
-      scanStart = segmentEnd;
-      break;
-    }
-    pos = segmentEnd;
-  }
-
-  if (componentCount !== 1) {
+  const scan = parseLosslessScan(encoded);
+  const { width, height, restartInterval, pointTransform } = scan;
+  if (scan.componentCount !== 1) {
     throw new Error('Only single-component (grayscale) JPEG Lossless is supported.');
   }
-  const table = tables.get(tableId);
+  const table = scan.tables.get(scan.tableId);
   if (!table) throw new Error('JPEG Lossless stream is missing its Huffman table.');
-  if (scanStart < 0 || width === 0 || height === 0) {
+  if (scan.dataStart < 0 || width === 0 || height === 0) {
     throw new Error('JPEG Lossless stream is missing scan data.');
   }
 
-  const reader = new JpegBitReader(encoded, scanStart);
+  const reader = new JpegBitReader(encoded, scan.dataStart);
   const reconstructed = new Int32Array(width * height);
-  const defaultPrediction = 1 << (precision - pointTransform - 1);
-  let useDefault = true;
-  let mcu = 0;
+  const defaultPrediction = 1 << (scan.precision - pointTransform - 1);
+  const interior = PREDICTORS[scan.predictor] ?? PREDICT_LEFT;
 
-  for (let y = 0; y < height; y++) {
-    for (let x = 0; x < width; x++) {
-      if (restartInterval > 0 && mcu > 0 && mcu % restartInterval === 0) {
-        reader.restart();
-        useDefault = true;
-      }
-      const index = y * width + x;
-      let prediction: number;
-      if (useDefault) {
-        prediction = defaultPrediction;
-      } else if (x === 0) {
-        prediction = reconstructed[index - width]!;
-      } else if (y === 0) {
-        prediction = reconstructed[index - 1]!;
-      } else {
-        prediction = predict(
-          predictor,
-          reconstructed[index - 1]!,
-          reconstructed[index - width]!,
-          reconstructed[index - width - 1]!,
-        );
-      }
-      useDefault = false;
-
-      const magnitude = decodeHuffman(reader, table);
-      const difference = receiveAndExtend(reader, magnitude);
-      reconstructed[index] = (prediction + difference) & 0xffff;
-      mcu++;
-    }
+  for (let index = 0; index < reconstructed.length; index++) {
+    const restarts = restartInterval > 0 && index > 0 && index % restartInterval === 0;
+    if (restarts) reader.restart();
+    const prediction =
+      index === 0 || restarts
+        ? defaultPrediction
+        : predictorAt(index, width, interior)(
+            reconstructed[index - 1]!,
+            reconstructed[index - width]!,
+            reconstructed[index - width - 1]!,
+          );
+    const difference = receiveAndExtend(reader, decodeHuffman(reader, table));
+    reconstructed[index] = (prediction + difference) & 0xffff;
   }
 
   const out = allocSamples(info, width * height);
@@ -407,18 +395,16 @@ function alignRescale(raw: PixelSamples, from: Rescale, to: Rescale): PixelSampl
   return aligned;
 }
 
-export function decodeSliceBytes(buffer: ArrayBuffer, request: SliceRequest): DecodedSlice {
-  const bytes = new Uint8Array(buffer);
+function decodeFrame(bytes: Uint8Array<ArrayBuffer>, request: SliceRequest): PixelSamples {
   const { info, transferSyntax } = request;
-  let raw: PixelSamples;
-  if (transferSyntax === RLE_LOSSLESS) {
-    raw = decodeRle(readEncapsulatedFrame(bytes), info);
-  } else if (JPEG_LOSSLESS.has(transferSyntax)) {
-    raw = decodeJpegLossless(readEncapsulatedFrame(bytes), info);
-  } else {
-    raw = nativeSamples(bytes, info);
+  if (transferSyntax === RLE_LOSSLESS) return decodeRle(readEncapsulatedFrame(bytes), info);
+  if (JPEG_LOSSLESS.has(transferSyntax)) {
+    return decodeJpegLossless(readEncapsulatedFrame(bytes), info);
   }
-  const samples = alignRescale(raw, request.rescale, request.targetRescale);
+  return nativeSamples(bytes, info);
+}
+
+function sampleRange(samples: PixelSamples): { min: number; max: number } {
   let min = Number.POSITIVE_INFINITY;
   let max = Number.NEGATIVE_INFINITY;
   for (let i = 0; i < samples.length; i++) {
@@ -426,5 +412,11 @@ export function decodeSliceBytes(buffer: ArrayBuffer, request: SliceRequest): De
     if (value < min) min = value;
     if (value > max) max = value;
   }
-  return { kind: 'slice', index: request.index, samples, min, max };
+  return { min, max };
+}
+
+export function decodeSliceBytes(buffer: ArrayBuffer, request: SliceRequest): DecodedSlice {
+  const raw = decodeFrame(new Uint8Array(buffer), request);
+  const samples = alignRescale(raw, request.rescale, request.targetRescale);
+  return { kind: 'slice', index: request.index, samples, ...sampleRange(samples) };
 }

@@ -96,18 +96,20 @@ export function sliceRange(geometry: VolumeGeometry, normal: Vec3): SliceRange {
   };
 }
 
+function focalDepth(camera: Camera, geometry: VolumeGeometry, normal: Vec3): number {
+  return dot(sub(camera.focalPoint, geometry.origin), normal);
+}
+
 export function sliceIndex(camera: Camera, geometry: VolumeGeometry): number {
   const { normal } = camera.basis();
-  const depth = dot(sub(camera.focalPoint, geometry.origin), normal);
-  return Math.round(depth / sliceSpacing(geometry, normal));
+  return Math.round(focalDepth(camera, geometry, normal) / sliceSpacing(geometry, normal));
 }
 
 export function scrollSlices(camera: Camera, geometry: VolumeGeometry, count: number): void {
   const { normal } = camera.basis();
   const { spacing, first, last } = sliceRange(geometry, normal);
   const target = Math.min(last, Math.max(first, sliceIndex(camera, geometry) + count));
-  const depth = dot(sub(camera.focalPoint, geometry.origin), normal);
-  camera.focalPoint = add(camera.focalPoint, scale(normal, target * spacing - depth));
+  camera.scrollSlab(target * spacing - focalDepth(camera, geometry, normal));
 }
 
 function halfExtentAlong(geometry: VolumeGeometry, dir: Vec3): number {
