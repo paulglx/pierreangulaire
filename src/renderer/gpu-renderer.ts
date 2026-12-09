@@ -23,7 +23,7 @@ import {
 import { imageShader, labelShader, segmentationResolveShader } from './raycast-shader';
 import type { Renderer } from './renderer';
 
-const UNIFORM_ROWS = 13;
+const UNIFORM_ROWS = 15;
 const UNIFORM_FLOATS = UNIFORM_ROWS * 4;
 const RANGE_FLOATS = 4;
 const SEG_VOXEL_BYTES = OVERLAP_DEPTH * 2;
@@ -45,6 +45,8 @@ interface VolumeResource {
   segAtlas: GPUTexture | null;
   segAtlasView: GPUTextureView | null;
   segSlotCount: number;
+  paintedLow: [number, number, number];
+  paintedHigh: [number, number, number];
   labelBuffer: GPUBuffer;
   labelVersion: number;
 }
@@ -324,6 +326,8 @@ export class GPURenderer implements Renderer {
       pageView: pageTexture.createView(),
       pageData: new Int32Array(brickCount),
       segAtlas: null,
+      paintedLow: [dx, dy, dz],
+      paintedHigh: [-1, -1, -1],
       segAtlasView: null,
       segSlotCount: 0,
       labelBuffer: this.device.createBuffer({
@@ -425,6 +429,13 @@ export class GPURenderer implements Renderer {
       const brick = volume.segmentation.readBrick(index);
       const [w, h] = brick.size;
       const [ox, oy, oz] = region.offset;
+      const brickOrigin = brickTexel(grid, index);
+      [brickOrigin.x, brickOrigin.y, brickOrigin.z].forEach((brickCoord, axis) => {
+        const first = brickCoord * brickSize + region.offset[axis]!;
+        const last = first + region.size[axis]! - 1;
+        resource.paintedLow[axis] = Math.min(resource.paintedLow[axis]!, first);
+        resource.paintedHigh[axis] = Math.max(resource.paintedHigh[axis]!, last);
+      });
       let slotEntry = resource.pageData[index]!;
       if (slotEntry === 0) {
         slotEntry = packSlotEntry(slotCoord(resource.segSlotCount++));
@@ -603,7 +614,7 @@ export class GPURenderer implements Renderer {
       }
 
       const segEnabled = viewport.segmentationVisible && volumeResource.segAtlas !== null;
-      writeUniforms(resource.uniformData, viewport, volumeResource.tiling);
+      writeUniforms(resource.uniformData, viewport, volumeResource);
       this.device.queue.writeBuffer(resource.uniformBuffer, 0, resource.uniformData);
 
       const canvasTexture = resource.context.getCurrentTexture();
@@ -834,7 +845,8 @@ function voxelsPerWorldUnit({ direction, spacing }: VolumeGeometry, along: Vec3)
   );
 }
 
-function writeUniforms(arr: Float32Array, viewport: Viewport, tiling: DepthTiling): void {
+function writeUniforms(arr: Float32Array, viewport: Viewport, resource: VolumeResource): void {
+  const { tiling, paintedLow, paintedHigh } = resource;
   const { camera, canvas, slabThickness, windowLevel } = viewport;
   const { geometry, store, rescale } = viewport.volume;
   const { direction, origin, spacing, dims } = geometry;
@@ -860,6 +872,8 @@ function writeUniforms(arr: Float32Array, viewport: Viewport, tiling: DepthTilin
     [store.bricksPerAxis, rescale.intercept],
     [cellsPerAxis, CELL_SIZE],
     [[tiling.tileDepth, tiling.tiles, 0], 0],
+    [paintedLow.map((voxel) => Math.max(voxel - 0.5, 0)), 0],
+    [paintedHigh.map((voxel, axis) => Math.min(voxel + 0.5, dims[axis]! - 1)), 0],
   ];
   rows.forEach(([xyz, w], row) => arr.set([...xyz, w], row * 4));
 }

@@ -28,6 +28,8 @@ struct Uniforms {
   cellSize: f32,
   tileDepth: f32,
   tiles: f32,
+  labelLow: vec3<f32>,
+  labelHigh: vec3<f32>,
 };
 
 @group(0) @binding(0) var<uniform> U: Uniforms;
@@ -87,19 +89,19 @@ struct Ray {
   last: i32,
 };
 
-fn clipAxis(startC: f32, dirC: f32, hiC: f32, t: vec2<f32>) -> vec2<f32> {
+fn clipAxis(startC: f32, dirC: f32, loC: f32, hiC: f32, t: vec2<f32>) -> vec2<f32> {
   if (abs(dirC) < 1e-6) {
-    if (startC < 0.0 || startC > hiC) {
+    if (startC < loC || startC > hiC) {
       return vec2<f32>(1.0, 0.0);
     }
     return t;
   }
-  let a = (0.0 - startC) / dirC;
+  let a = (loC - startC) / dirC;
   let b = (hiC - startC) / dirC;
   return vec2<f32>(max(t.x, min(a, b)), min(t.y, max(a, b)));
 }
 
-fn castRay(uv: vec2<f32>) -> Ray {
+fn castRay(uv: vec2<f32>, low: vec3<f32>, high: vec3<f32>) -> Ray {
   let plane = viewPlanePoint(uv);
   let lastIndex = max(U.sampleCount, 1.0) - 1.0;
   var ray: Ray;
@@ -117,9 +119,9 @@ fn castRay(uv: vec2<f32>) -> Ray {
   ray.inset = select(vec3<f32>(LEAP_MARGIN), vec3<f32>(-LEAP_MARGIN), forward);
 
   var t = vec2<f32>(0.0, lastIndex);
-  t = clipAxis(ray.start.x, ray.step.x, U.dims.x - 1.0, t);
-  t = clipAxis(ray.start.y, ray.step.y, U.dims.y - 1.0, t);
-  t = clipAxis(ray.start.z, ray.step.z, U.dims.z - 1.0, t);
+  t = clipAxis(ray.start.x, ray.step.x, low.x, high.x, t);
+  t = clipAxis(ray.start.y, ray.step.y, low.y, high.y, t);
+  t = clipAxis(ray.start.z, ray.step.z, low.z, high.z, t);
   ray.first = 0;
   ray.last = -1;
   if (t.x <= t.y) {
@@ -226,7 +228,7 @@ fn heatColor(heat: f32) -> vec3<f32> {
 
 @fragment
 fn fs(in: VertexOut) -> @location(0) vec4<f32> {
-  let ray = castRay(in.uv);
+  let ray = castRay(in.uv, vec3<f32>(0.0), U.dims - vec3<f32>(1.0));
   if (ray.first > ray.last) {
     return vec4<f32>(0.0, 0.0, 0.0, 1.0);
   }
@@ -386,7 +388,7 @@ ${surface ? '  @location(1) depths: vec4<u32>,' : ''}
 
 @fragment
 fn fs(in: VertexOut) -> FragOut {
-  let ray = castRay(in.uv);
+  let ray = castRay(in.uv, U.labelLow, U.labelHigh);
   var seen: array<u32, 8>;
   var seenCount = 0u;
 ${
