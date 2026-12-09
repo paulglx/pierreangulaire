@@ -23,7 +23,14 @@ export interface SegmentationDirtyRegion {
   readonly size: readonly [number, number, number];
 }
 
-type TouchedBox = [number, number, number, number, number, number];
+type DirtyBox = [
+  lowI: number,
+  lowJ: number,
+  lowK: number,
+  highI: number,
+  highJ: number,
+  highK: number,
+];
 
 function hslColor(
   hue: number,
@@ -56,14 +63,18 @@ function writeLabel(table: Float32Array, segment: number, style: LabelStyle): vo
   table.set(style.visible ? [...style.color, style.opacity] : [0, 0, 0, 0], segment * 4);
 }
 
-let sharedDefaultTable: Float32Array | null = null;
+function buildDefaultLabelTable(): Float32Array {
+  const table = new Float32Array(SEGMENT_COUNT * 4);
+  for (let segment = 1; segment < SEGMENT_COUNT; segment++) {
+    writeLabel(table, segment, defaultStyle(segment));
+  }
+  return table;
+}
+
+let sharedDefaultTable: Float32Array | undefined;
 
 function defaultLabelTable(): Float32Array {
-  if (sharedDefaultTable) return sharedDefaultTable;
-  sharedDefaultTable = new Float32Array(SEGMENT_COUNT * 4);
-  for (let segment = 1; segment < SEGMENT_COUNT; segment++) {
-    writeLabel(sharedDefaultTable, segment, defaultStyle(segment));
-  }
+  sharedDefaultTable ??= buildDefaultLabelTable();
   return sharedDefaultTable;
 }
 
@@ -77,9 +88,9 @@ export class Segmentation {
   private readonly styles = new Map<number, LabelStyle>();
   private readonly voxelsPerSegment = new Uint32Array(SEGMENT_COUNT);
   private readonly slotsPerBrick: Uint32Array;
-  private readonly dirty = new Map<number, TouchedBox>();
+  private readonly dirty = new Map<number, DirtyBox>();
   private lastDirtyBrick = -1;
-  private lastDirtyBox: TouchedBox | null = null;
+  private lastDirtyBox: DirtyBox = [0, 0, 0, 0, 0, 0];
   private version = 0;
 
   constructor(geometry: VolumeGeometry, brickSize: number) {
@@ -179,7 +190,6 @@ export class Segmentation {
     );
     this.dirty.clear();
     this.lastDirtyBrick = -1;
-    this.lastDirtyBox = null;
     return out;
   }
 
@@ -222,48 +232,39 @@ export class Segmentation {
     const lk = k - bz * size;
     const offset = (li + lj * w + lk * w * h) * OVERLAP_DEPTH;
 
-    let emptySlot = -1;
-    let lowestSlot = 0;
-    let lowest = SEGMENT_COUNT;
-    for (let slot = 0; slot < OVERLAP_DEPTH; slot++) {
-      const existing = slots[offset + slot]!;
-      if (existing === segment) return;
-      if (existing === 0) {
-        if (emptySlot === -1) emptySlot = slot;
-      } else if (existing < lowest) {
-        lowest = existing;
-        lowestSlot = slot;
-      }
+    let lowestSlot = offset;
+    for (let slot = offset; slot < offset + OVERLAP_DEPTH; slot++) {
+      if (slots[slot] === segment) return;
+      if (slots[slot]! < slots[lowestSlot]!) lowestSlot = slot;
     }
-    if (emptySlot !== -1) {
-      slots[offset + emptySlot] = segment;
-      this.slotsPerBrick[brickIndex] = this.slotsPerBrick[brickIndex]! + 1;
-    } else if (lowest < segment) {
-      this.voxelsPerSegment[lowest] = this.voxelsPerSegment[lowest]! - 1;
-      slots[offset + lowestSlot] = segment;
-    } else {
-      return;
-    }
+    const replaced = slots[lowestSlot]!;
+    if (replaced > segment) return;
+    slots[lowestSlot] = segment;
+    if (replaced === 0) this.slotsPerBrick[brickIndex] = this.slotsPerBrick[brickIndex]! + 1;
+    else this.voxelsPerSegment[replaced] = this.voxelsPerSegment[replaced]! - 1;
     this.voxelsPerSegment[segment] = this.voxelsPerSegment[segment]! + 1;
     this.touch(brickIndex, li, lj, lk);
   }
 
+  private dirtyBoxOf(brickIndex: number, i: number, j: number, k: number): DirtyBox {
+    const existing = this.dirty.get(brickIndex);
+    if (existing) return existing;
+    const box: DirtyBox = [i, j, k, i, j, k];
+    this.dirty.set(brickIndex, box);
+    return box;
+  }
+
   private touch(brickIndex: number, i: number, j: number, k: number): void {
-    let box = this.lastDirtyBox;
-    if (brickIndex !== this.lastDirtyBrick || box === null) {
-      box = this.dirty.get(brickIndex) ?? null;
-      if (box === null) {
-        box = [i, j, k, i, j, k];
-        this.dirty.set(brickIndex, box);
-      }
+    if (brickIndex !== this.lastDirtyBrick) {
+      this.lastDirtyBox = this.dirtyBoxOf(brickIndex, i, j, k);
       this.lastDirtyBrick = brickIndex;
-      this.lastDirtyBox = box;
     }
-    if (i < box[0]) box[0] = i;
-    if (j < box[1]) box[1] = j;
-    if (k < box[2]) box[2] = k;
-    if (i > box[3]) box[3] = i;
-    if (j > box[4]) box[4] = j;
-    if (k > box[5]) box[5] = k;
+    const box = this.lastDirtyBox;
+    box[0] = Math.min(box[0], i);
+    box[1] = Math.min(box[1], j);
+    box[2] = Math.min(box[2], k);
+    box[3] = Math.max(box[3], i);
+    box[4] = Math.max(box[4], j);
+    box[5] = Math.max(box[5], k);
   }
 }

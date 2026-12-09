@@ -10,10 +10,9 @@ import type {
   ToolState,
 } from './tool';
 
-const WHEEL_PIXELS_PER_STEP = 100;
-const WHEEL_LINES_PER_STEP = 3;
-const BUTTONS: readonly (MouseButton | undefined)[] = ['primary', 'auxiliary', 'secondary'];
-const MODIFIER_ORDER: readonly Modifier[] = ['shift', 'ctrl', 'alt', 'meta'];
+const WHEEL_DELTA_PER_STEP_BY_DELTA_MODE: readonly number[] = [100, 3, 1];
+const BUTTONS: readonly MouseButton[] = ['primary', 'auxiliary', 'secondary'];
+const MODIFIERS: readonly Modifier[] = ['shift', 'ctrl', 'alt', 'meta'];
 const EDITABLE_SELECTOR = 'input, textarea, select, [contenteditable]';
 
 interface Registration {
@@ -23,7 +22,7 @@ interface Registration {
 
 interface BoundTool {
   readonly tool: Tool;
-  readonly binding: Binding;
+  readonly stepsPerTrigger: number;
 }
 
 interface ActiveGesture {
@@ -37,17 +36,8 @@ interface Hover {
   canvasPoint: CanvasPoint;
 }
 
-function modifiersOf(event: MouseEvent | KeyboardEvent): Modifier[] {
-  const modifiers: Modifier[] = [];
-  if (event.shiftKey) modifiers.push('shift');
-  if (event.ctrlKey) modifiers.push('ctrl');
-  if (event.altKey) modifiers.push('alt');
-  if (event.metaKey) modifiers.push('meta');
-  return modifiers;
-}
-
-function modifierKey(modifiers: readonly Modifier[] = []): string {
-  return MODIFIER_ORDER.filter((modifier) => modifiers.includes(modifier)).join('+');
+function modifierKey(isHeld: (modifier: Modifier) => boolean): string {
+  return MODIFIERS.filter(isHeld).join('+');
 }
 
 function triggerKey(binding: Binding): string {
@@ -57,14 +47,21 @@ function triggerKey(binding: Binding): string {
 }
 
 function bindingKey(binding: Binding): string {
-  return `${triggerKey(binding)}|${modifierKey(binding.modifiers)}`;
+  const { modifiers = [] } = binding;
+  return `${triggerKey(binding)}|${modifierKey((modifier) => modifiers.includes(modifier))}`;
+}
+
+function eventKey(trigger: string, event: MouseEvent | KeyboardEvent): string {
+  return `${trigger}|${modifierKey((modifier) => event[`${modifier}Key`])}`;
+}
+
+function stepsPerTrigger(binding: Binding): number {
+  return 'steps' in binding ? (binding.steps ?? 1) : 1;
 }
 
 function wheelSteps(event: WheelEvent): number {
-  const delta = event.deltaY !== 0 ? event.deltaY : event.deltaX;
-  if (event.deltaMode === WheelEvent.DOM_DELTA_LINE) return delta / WHEEL_LINES_PER_STEP;
-  if (event.deltaMode === WheelEvent.DOM_DELTA_PAGE) return delta;
-  return delta / WHEEL_PIXELS_PER_STEP;
+  const delta = event.deltaY || event.deltaX;
+  return delta / WHEEL_DELTA_PER_STEP_BY_DELTA_MODE[event.deltaMode]!;
 }
 
 function canvasPointOf(canvas: HTMLCanvasElement, event: MouseEvent): CanvasPoint {
@@ -198,41 +195,45 @@ export class ToolManager {
     for (const [tool, registration] of this.registrations) {
       if (registration.state !== 'active') continue;
       for (const binding of registration.bindings) {
-        this.boundTools.set(bindingKey(binding), { tool, binding });
+        this.boundTools.set(bindingKey(binding), {
+          tool,
+          stepsPerTrigger: stepsPerTrigger(binding),
+        });
       }
     }
   }
 
   private find(trigger: string, event: MouseEvent | KeyboardEvent): BoundTool | undefined {
-    return this.boundTools.get(`${trigger}|${modifierKey(modifiersOf(event))}`);
+    return this.boundTools.get(eventKey(trigger, event));
   }
 
   private toolEvent(viewport: Viewport, canvasPoint: CanvasPoint): ToolEvent {
     return { viewport, canvasPoint, worldPoint: viewport.canvasToWorld(canvasPoint) };
   }
 
+  private hoverAt(viewport: Viewport, event: MouseEvent): ToolEvent {
+    const canvasPoint = canvasPointOf(viewport.canvas, event);
+    this.hover = { viewport, canvasPoint };
+    return this.toolEvent(viewport, canvasPoint);
+  }
+
   private onPointerDown(viewport: Viewport, event: PointerEvent): void {
     if (this.gesture) return;
-    const button = BUTTONS[event.button];
-    if (!button) return;
-    const bound = this.find(`button:${button}`, event);
+    const bound = this.find(`button:${BUTTONS[event.button]}`, event);
     if (!bound?.tool.beginDrag) return;
     event.preventDefault();
     viewport.canvas.setPointerCapture(event.pointerId);
-    const canvasPoint = canvasPointOf(viewport.canvas, event);
-    this.hover = { viewport, canvasPoint };
     this.gesture = {
       pointerId: event.pointerId,
       viewport,
-      drag: bound.tool.beginDrag(this.toolEvent(viewport, canvasPoint)),
+      drag: bound.tool.beginDrag(this.hoverAt(viewport, event)),
     };
   }
 
   private onPointerMove(viewport: Viewport, event: PointerEvent): void {
-    const canvasPoint = canvasPointOf(viewport.canvas, event);
-    this.hover = { viewport, canvasPoint };
+    const toolEvent = this.hoverAt(viewport, event);
     if (this.gesture?.pointerId !== event.pointerId || this.gesture.viewport !== viewport) return;
-    this.gesture.drag.move(this.toolEvent(viewport, canvasPoint));
+    this.gesture.drag.move(toolEvent);
   }
 
   private endGesture(event: PointerEvent): void {
@@ -255,25 +256,22 @@ export class ToolManager {
 
   private onWheel(viewport: Viewport, event: WheelEvent): void {
     const bound = this.find('wheel', event);
-    if (!bound?.tool.step || !('wheel' in bound.binding)) return;
+    if (!bound?.tool.step) return;
     event.preventDefault();
-    const canvasPoint = canvasPointOf(viewport.canvas, event);
-    this.hover = { viewport, canvasPoint };
-    const stepsPerWheelStep = bound.binding.steps ?? 1;
     bound.tool.step({
-      ...this.toolEvent(viewport, canvasPoint),
-      steps: wheelSteps(event) * stepsPerWheelStep,
+      ...this.hoverAt(viewport, event),
+      steps: wheelSteps(event) * bound.stepsPerTrigger,
     });
   }
 
   private onKeyDown(viewport: Viewport, event: KeyboardEvent): void {
     if (this.hover?.viewport !== viewport || isEditable(event.target)) return;
     const bound = this.find(`key:${event.key}`, event);
-    if (!bound?.tool.step || !('key' in bound.binding)) return;
+    if (!bound?.tool.step) return;
     event.preventDefault();
     bound.tool.step({
       ...this.toolEvent(viewport, this.hover.canvasPoint),
-      steps: bound.binding.steps,
+      steps: bound.stepsPerTrigger,
     });
   }
 }

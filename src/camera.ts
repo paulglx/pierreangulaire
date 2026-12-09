@@ -63,17 +63,14 @@ export class Camera {
   }
 }
 
+function closestAxis(axes: readonly Vec3[], target: Vec3): number {
+  const alignments = axes.map((axis) => Math.abs(dot(axis, target)));
+  return alignments.indexOf(Math.max(...alignments));
+}
+
 export function sliceSpacing(geometry: VolumeGeometry, normal: Vec3): number {
-  let best = 0;
-  for (let axis = 1; axis < 3; axis++) {
-    if (
-      Math.abs(dot(geometry.direction[axis]!, normal)) >
-      Math.abs(dot(geometry.direction[best]!, normal))
-    ) {
-      best = axis;
-    }
-  }
-  return geometry.spacing[best]! / Math.abs(dot(geometry.direction[best]!, normal));
+  const axis = closestAxis(geometry.direction, normal);
+  return geometry.spacing[axis]! / Math.abs(dot(geometry.direction[axis]!, normal));
 }
 
 export interface SliceRange {
@@ -89,8 +86,8 @@ export function sliceRange(geometry: VolumeGeometry, normal: Vec3): SliceRange {
   for (let axis = 0; axis < 3; axis++) {
     const span =
       (geometry.dims[axis]! - 1) * geometry.spacing[axis]! * dot(geometry.direction[axis]!, normal);
-    if (span < 0) minDepth += span;
-    else maxDepth += span;
+    minDepth += Math.min(span, 0);
+    maxDepth += Math.max(span, 0);
   }
   return {
     spacing,
@@ -128,11 +125,7 @@ function snapToVolumeAxes(
 ): { normal: Vec3; up: Vec3 } {
   const unclaimed = [...geometry.direction];
   const claimClosest = (target: Vec3): Vec3 => {
-    let best = 0;
-    for (let i = 1; i < unclaimed.length; i++) {
-      if (Math.abs(dot(unclaimed[i]!, target)) > Math.abs(dot(unclaimed[best]!, target))) best = i;
-    }
-    const [axis] = unclaimed.splice(best, 1) as [Vec3];
+    const [axis] = unclaimed.splice(closestAxis(unclaimed, target), 1) as [Vec3];
     return dot(axis, target) < 0 ? scale(axis, -1) : axis;
   };
   const normal = claimClosest(reference.normal);

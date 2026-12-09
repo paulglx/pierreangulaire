@@ -1,5 +1,6 @@
-import { type CanvasPoint, scrollSlices, sliceRange } from '../camera';
+import { scrollSlices, sliceRange } from '../camera';
 import { sub } from '../math';
+import type { Viewport } from '../viewport';
 import type { DragGesture, Tool, ToolEvent, ToolStepEvent } from './tool';
 
 const ZOOM_PER_STEP = 1.5;
@@ -7,12 +8,30 @@ const ZOOM_PER_CANVAS_HEIGHT = Math.exp(4);
 const ROTATION_PER_CANVAS_HEIGHT = Math.PI;
 const WINDOW_WIDTH_PER_CANVAS_HEIGHT = Math.exp(2);
 
-function verticalTravel(from: CanvasPoint, to: CanvasPoint, event: ToolEvent): number {
-  return (to.y - from.y) / event.viewport.canvas.height;
+interface Travel {
+  readonly horizontal: number;
+  readonly vertical: number;
 }
 
-function horizontalTravel(from: CanvasPoint, to: CanvasPoint, event: ToolEvent): number {
-  return (to.x - from.x) / event.viewport.canvas.height;
+function travelTracker(start: ToolEvent): (event: ToolEvent) => Travel {
+  let previous = start.canvasPoint;
+  return ({ canvasPoint, viewport }) => {
+    const travel = {
+      horizontal: (canvasPoint.x - previous.x) / viewport.canvas.height,
+      vertical: (canvasPoint.y - previous.y) / viewport.canvas.height,
+    };
+    previous = canvasPoint;
+    return travel;
+  };
+}
+
+function scrollWholeSlices(viewport: Viewport, pendingSlices: number): number {
+  const whole = Math.trunc(pendingSlices);
+  if (whole !== 0) {
+    scrollSlices(viewport.camera, viewport.volume.geometry, whole);
+    viewport.markDirty();
+  }
+  return pendingSlices - whole;
 }
 
 export class PanTool implements Tool {
@@ -35,12 +54,11 @@ export class ZoomTool implements Tool {
   readonly name = 'Zoom';
 
   beginDrag(start: ToolEvent): DragGesture {
-    let previous = start.canvasPoint;
+    const travelSince = travelTracker(start);
     return {
       move(event) {
-        const travel = verticalTravel(previous, event.canvasPoint, event);
-        previous = event.canvasPoint;
-        event.viewport.camera.zoomAt(ZOOM_PER_CANVAS_HEIGHT ** -travel, start.worldPoint);
+        const { vertical } = travelSince(event);
+        event.viewport.camera.zoomAt(ZOOM_PER_CANVAS_HEIGHT ** -vertical, start.worldPoint);
         event.viewport.markDirty();
       },
     };
@@ -57,7 +75,7 @@ export class SlabScrollTool implements Tool {
   private readonly pendingSteps = new Map<string, number>();
 
   beginDrag(start: ToolEvent): DragGesture {
-    let previous = start.canvasPoint;
+    const travelSince = travelTracker(start);
     let pending = 0;
     return {
       move(event) {
@@ -66,25 +84,15 @@ export class SlabScrollTool implements Tool {
           viewport.volume.geometry,
           viewport.camera.basis().normal,
         );
-        pending += verticalTravel(previous, event.canvasPoint, event) * (last - first + 1);
-        previous = event.canvasPoint;
-        const whole = Math.trunc(pending);
-        if (whole === 0) return;
-        pending -= whole;
-        scrollSlices(viewport.camera, viewport.volume.geometry, whole);
-        viewport.markDirty();
+        pending += travelSince(event).vertical * (last - first + 1);
+        pending = scrollWholeSlices(viewport, pending);
       },
     };
   }
 
-  step(event: ToolStepEvent): void {
-    const { viewport } = event;
-    const pending = (this.pendingSteps.get(viewport.id) ?? 0) + event.steps;
-    const whole = Math.trunc(pending);
-    this.pendingSteps.set(viewport.id, pending - whole);
-    if (whole === 0) return;
-    scrollSlices(viewport.camera, viewport.volume.geometry, whole);
-    viewport.markDirty();
+  step({ viewport, steps }: ToolStepEvent): void {
+    const pending = (this.pendingSteps.get(viewport.id) ?? 0) + steps;
+    this.pendingSteps.set(viewport.id, scrollWholeSlices(viewport, pending));
   }
 }
 
@@ -92,18 +100,14 @@ export class RotateTool implements Tool {
   readonly name = 'Rotate';
 
   beginDrag(start: ToolEvent): DragGesture {
-    let previous = start.canvasPoint;
+    const travelSince = travelTracker(start);
     return {
       move(event) {
         const { camera } = event.viewport;
         const { right, trueUp } = camera.basis();
-        const yaw =
-          horizontalTravel(previous, event.canvasPoint, event) * ROTATION_PER_CANVAS_HEIGHT;
-        const pitch =
-          verticalTravel(previous, event.canvasPoint, event) * ROTATION_PER_CANVAS_HEIGHT;
-        previous = event.canvasPoint;
-        camera.rotateAround(start.worldPoint, trueUp, -yaw);
-        camera.rotateAround(start.worldPoint, right, -pitch);
+        const { horizontal, vertical } = travelSince(event);
+        camera.rotateAround(start.worldPoint, trueUp, -horizontal * ROTATION_PER_CANVAS_HEIGHT);
+        camera.rotateAround(start.worldPoint, right, -vertical * ROTATION_PER_CANVAS_HEIGHT);
         event.viewport.markDirty();
       },
     };
@@ -114,17 +118,15 @@ export class WindowLevelTool implements Tool {
   readonly name = 'WindowLevel';
 
   beginDrag(start: ToolEvent): DragGesture {
-    let previous = start.canvasPoint;
+    const travelSince = travelTracker(start);
     return {
       move(event) {
         const { viewport } = event;
         const { center, width } = viewport.windowLevel;
-        const widthTravel = horizontalTravel(previous, event.canvasPoint, event);
-        const centerTravel = verticalTravel(previous, event.canvasPoint, event);
-        previous = event.canvasPoint;
+        const { horizontal, vertical } = travelSince(event);
         viewport.setWindowLevel({
-          center: center + centerTravel * width,
-          width: width * WINDOW_WIDTH_PER_CANVAS_HEIGHT ** widthTravel,
+          center: center + vertical * width,
+          width: width * WINDOW_WIDTH_PER_CANVAS_HEIGHT ** horizontal,
         });
       },
     };

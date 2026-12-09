@@ -58,13 +58,13 @@ export class RenderingEngine {
   }
 
   destroyVolume(id: string): void {
-    if (!this.volumes.has(id)) return;
-    for (const viewport of this.viewports.values()) {
-      if (viewport.volume.id === id) {
-        throw new Error(
-          `Cannot destroy volume ${id}: viewport ${viewport.id} still references it. Destroy the viewport first.`,
-        );
-      }
+    const volume = this.volumes.get(id);
+    if (!volume) return;
+    const [viewport] = this.viewportsOf(volume);
+    if (viewport) {
+      throw new Error(
+        `Cannot destroy volume ${id}: viewport ${viewport.id} still references it. Destroy the viewport first.`,
+      );
     }
     this.volumes.delete(id);
     this.renderer.onVolumeDestroyed(id);
@@ -122,10 +122,12 @@ export class RenderingEngine {
       const segDirty = volume.segmentation.takeDirtyRegions();
       if (segDirty.length > 0) this.renderer.uploadSegmentationRegions(volume, segDirty);
       if (band === undefined && segDirty.length === 0) continue;
-      for (const viewport of this.viewports.values()) {
-        if (viewport.volume.id === volume.id) viewport.markDirty();
-      }
+      for (const viewport of this.viewportsOf(volume)) viewport.markDirty();
     }
+  }
+
+  private viewportsOf(volume: Volume): Viewport[] {
+    return [...this.viewports.values()].filter((viewport) => viewport.volume === volume);
   }
 
   destroy(): void {
